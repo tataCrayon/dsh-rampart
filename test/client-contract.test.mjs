@@ -191,6 +191,54 @@ test('预占段从空闲里切出来，不混进「已用」（预占一个字�
   assert.ok(source.includes('guard.availCommitMbRaw ?? guard.availCommitMb'), '可用提交也按原始读数显示')
 })
 
+test('面板永远向上展开（与 DSH 上下文面板一致），空间不够只压高度不换方向', () => {
+  const exported = materialize()
+  assert.equal(typeof exported.panelPlacement, 'function', '定位必须是可单测的纯函数')
+
+  // 锚点上方只剩 180px（不够放整块面板）→ 仍然向上，只是把高度压到 180
+  const cramped = exported.panelPlacement({ top: 200, bottom: 240, left: 100 }, 1200, 800)
+  assert.equal(cramped.top, undefined, '任何情况下都不从锚点下沿展开：那会盖住输入框')
+  assert.equal(cramped.bottom, 800 - 200 + 8, '底边必须贴着锚点上沿 + 8px')
+  assert.equal(cramped.maxHeight, 180, '高度 = 上方剩余空间（200 − 8 − 12）')
+
+  // 窗口很高、上方充足：同样向上，高度给满剩余空间
+  const roomy = exported.panelPlacement({ top: 700, bottom: 740, left: 100 }, 1200, 1200)
+  assert.equal(roomy.top, undefined, '永远不向下')
+  assert.equal(roomy.bottom, 1200 - 700 + 8)
+  assert.equal(roomy.maxHeight, 680)
+
+  // 左右夹在视口内：靠近右边缘时不能溢出
+  const rightEdge = exported.panelPlacement({ top: 300, bottom: 340, left: 1180 }, 1200, 900)
+  assert.ok(rightEdge.left + 320 <= 1200 - 12 + 0.001, '面板右边缘必须留出 12px')
+
+  // 面板必须有独立的滚动区，否则压了高度也只能溢出
+  assert.ok(exported.CSS.includes('overflow-y:auto'), '面板内容超出 maxHeight 时必须内部滚动')
+  assert.ok(exported.CSS.includes('max-height:calc(100vh - 24px)'), 'CSS 侧也要兜一个视口上限')
+
+  // 极端：窗口被压得极扁，上方几乎没空间。不能算出 max-height:0（那等于不可见）。
+  const squashed = exported.panelPlacement({ top: 90, bottom: 110, left: 50 }, 800, 120)
+  assert.ok(squashed.maxHeight >= 120, `上方再窄也必须给可见高度，实际 ${squashed.maxHeight}`)
+})
+
+test('面板与 DSH 上下文面板叠在同一条 dock 上，层高不能互相盖住', () => {
+  const exported = materialize()
+  // 上下文面板在 dsh-client-ui-conversation 里写的是 z-index:1100。
+  // 我们比它高一层，否则两块面板同时打开时我们的会被它压住（看起来像「没打开」）。
+  assert.ok(exported.CSS.includes('z-index:1101'), '面板 z-index 必须高于上下文面板的 1100')
+})
+
+test('预占上限的文案与代码一致：上限是「此刻可用物理内存」，不是「空闲 − critical」', () => {
+  const exported = materialize()
+  const zhCap = exported.zh['guard.reserveCeiling']
+  const enCap = exported.en['guard.reserveCeiling']
+  // 代码里 reserveCeilingMb() 只夹当前空闲（再受 8192 固定天花板），从来没有减过 critical。
+  // 文案写成减法时，用户会以为 4.1 GB 空闲只能填 2.3 GB，而实际能填 4.1 GB。
+  assert.ok(!/critical/.test(zhCap), `中文上限文案不能提 critical 减法：${zhCap}`)
+  assert.ok(!/critical/.test(enCap), `英文上限文案不能提 critical 减法：${enCap}`)
+  assert.ok(zhCap.includes('{mb}'), '必须留占位符，否则面板上显示不出具体数')
+  assert.ok(enCap.includes('{mb}'), '英文同样要留占位符')
+})
+
 // 面板必须把「重活会在空闲 ≤ X 时被停」这个数说出来。0.3.0 的 bug 正是这个数
 // 被当成「预占值」悄悄变成了 critical + 预占，用户可以填一个自己都不知道后果的值。
 test('预占面板说明里的拦截线来自宿主（heavyDenyBelowMb），不是自己算的', () => {

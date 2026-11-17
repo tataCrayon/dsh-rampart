@@ -9,13 +9,23 @@
 
 ## 1. 装了什么
 
+> **2026-11-16 改法：转变更为正式依赖。** 原来的「junction + 一条 insert、不改 package.json」
+> 有个后果：DSH loader 认识它，但**插件市场（dshmarket）的「已安装」列表看不见它** ——
+> 市场只读 profile `package.json` 的 `dependencies`（`dshmarket/lib/profile.js` 的 `readInstalled()`），
+> 而这个包当时根本不在里面，所以「已安装 (4)」里只有另外四个。
+> 现在：`dependencies` 加 `"dsh-rampart": "link:D:/Projects/MyProjects/dsh-resource-guard"`，
+> `dsh.profile.bundles` 加 `dsh-rampart`，`pnpm install` 一次；profile 的 `cordis.patch.yml`
+> 里那条 `insert` 必须同时降级成**只按 id 的 config 覆盖**（bundle 自己的 patch 已经 insert 同一个 id，
+> 两处 insert 同 id 会冲突）。市场里显示为「本地开发 v0.3.1」，带启用开关。
+> 下面的原始记录保留，是当年的事实。
+
 | 位置 | 内容 |
 |---|---|
-| `D:\Users\zigang.wang\.dsh\profiles\desktop\node_modules\dsh-rampart` | 指向本仓库的 junction（`mklink /J`） |
-| `…\profiles\desktop\cordis.patch.yml` 末尾 | 一条 `insert`，`id: rampart`，名称 `dsh-rampart` |
-| 备份 | `cordis.patch.yml.bak-rampart-20261030-184919` |
+| `D:\Users\zigang.wang\.dsh\profiles\desktop\node_modules\dsh-rampart` | 指向本仓库的 junction（`mklink /J`；现由 pnpm 的 `link:` 维护） |
+| `…\profiles\desktop\cordis.patch.yml` 末尾 | 一条 `id: rampart` 的 config 覆盖（原为 `insert`） |
+| 备份 | `cordis.patch.yml.bak-rampart-20261030-184919`、`*.bak-rampart-bundle-20261116-154252` |
 
-**没有**改 `package.json`、**没有**重启应用。DSH 的 HMR 监听 profile patch，
+~~**没有**改 `package.json`~~（2026-11-16 起改成了依赖，见上），**没有**重启应用。DSH 的 HMR 监听 profile patch，
 保存后约 2 秒 live recomposition。
 
 ### 1.1 底栏读数条（2026-10-31 追加）

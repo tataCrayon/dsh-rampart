@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Rampart",
+    "description": "A memory-pressure guard for DeepSeek Harness: samples free physical and commit memory, grades pressure normal / warn / critical, refuses heavy tools (shell, workflow, subagent) at the line, and drops the host to below-normal priority only while pressure lasts. Shows beside the composer how much of the machine DSH itself is using, including whole-machine CPU."
+  }
+}

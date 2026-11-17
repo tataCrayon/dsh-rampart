@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "资源护栏",
+    "description": "给 DeepSeek Harness 加一道内存压力护栏：采样可用物理内存与提交内存，分 normal / warn / critical 三级，到线就拦重活（shell、workflow、子代理），只在压力持续期间把宿主降到低优先级。输入框旁还显示 DSH 自己占用了整机多少资源，含整机 CPU。"
+  }
+}

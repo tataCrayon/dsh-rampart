@@ -162,11 +162,19 @@ npm pack --dry-run              # 看一眼真的会打包哪些文件
 ```
 
 本次实测（**0.2.0**）的 `npm pack --dry-run`：**20 个文件、72.5 kB 包 / 192.9 kB 解包**。
-0.3.0 的 `files` 多了一项 `lib/reserve-store.js`，打包数字要重新看一遍再说。
+0.3.0 的 `files` 多了一项 `lib/reserve-store.js`；加完 locale 后 0.3.1 是 **23 个文件、
+99.8 kB 包 / 270.4 kB 解包**（`locale/en.json` 426 B、`locale/zh.json` 389 B）。
 
 `package.json` 的 `files` 已收敛：只带 `lib/`、`client/source.js`、`cordis.patch.yml`、
-启动壳的三个文件、`assets/icon-180.png`、`README.md`、`LICENSE`。
+`locale/*.json`、启动壳的三个文件、`assets/icon-180.png`、`README.md`、`LICENSE`。
 `deploy-desktop.md` / `PUBLISHING.md` 是本机现场记录，**不发布**（含本机路径）。
+
+> **`locale/*.json` 是插件的显示名与介绍**（2026-11-17 补）。DSH 的插件列表 / 插件市场
+> 不读 package.json 的 `description`，而是通过 ESM 解析 `dsh-rampart/locale/en.json` 取
+> `meta.title` / `meta.description`（`dsh-app-boot/src/package-meta.ts` 的 `readPluginMeta()`），
+> 中文界面优先取 `locale/zh.json`。所以这两个文件缺了，列表里就只剩包名加英文长描述；
+> 而且必须同时声明 `exports["./locale/*.json"]`——解析走的是真实 ESM exports，
+> 没有这条导出，`optionalResourcePath()` 会当成「资源不存在」直接回落到 package.json。
 
 > 不发 npm 也能用，而且是**市场接受**的做法：把 `npm pack` 的产物传到 GitHub Release，
 > 条目里用 `tarball:` 指向它即可（`tarball` 是条目的一等字段，市场站点会优先展示
