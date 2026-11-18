@@ -21,11 +21,19 @@ const bundle = readFileSync(new URL('../lib/client.js', import.meta.url), 'utf8'
 
 /**
  * 用假的 loader 执行 bundle，取回注册记录。
+ *
+ * 沙箱里必须带上 `innerWidth` / `innerHeight`：bundle 是 `new Function('window', ...)`
+ * 求值的，`window` 在这个函数里是**形参** —— 它会遮蔽 `globalThis.window`，所以
+ * 光设全局没用，面板定位会拿到 `undefined` 并算出 NaN。给上尺寸才和真实浏览器一致。
  * @returns {any} 注册记录。
  */
 function loadBundle() {
   const captured = []
-  const sandbox = { __ModuleLoader__: { load: (record) => captured.push(record) } }
+  const sandbox = {
+    __ModuleLoader__: { load: (record) => captured.push(record) },
+    innerWidth: 1600,
+    innerHeight: 900,
+  }
   // eslint-disable-next-line no-new-func
   new Function('window', bundle)(sandbox)
   assert.equal(captured.length, 1, '一个 bundle 应当只注册一个模块')
@@ -34,26 +42,70 @@ function loadBundle() {
 
 /**
  * 用假的 `require` 执行 factory，取回导出。
- * 只替身 react 的三个入口：真实运行时里它们由宿主提供。
+ * 只替身 react 的入口：真实运行时里它们由宿主提供。
+ * @param {{states?: any[], anchorRect?: object}} [options] `useState` 依次返回的值
+ *   （默认永远 null）；`anchorRect` 给第一个 ref 一个能返回布局盒的替身。
  * @returns {any} 导出对象。
  */
-function materialize() {
+function materialize(options = {}) {
   const record = loadBundle()
+  const states = options.states ?? []
+  let call = 0
+  let refCall = 0
   const reactStub = {
-    useState: () => [null, () => {}],
+    useState: (initial) => {
+      const value = call < states.length ? states[call] : initial ?? null
+      call += 1
+      return [value, () => {}]
+    },
     useEffect: () => {},
-    useRef: () => ({ current: null }),
+    useRef: () => {
+      refCall += 1
+      // 第一个 ref 是锚点；有 anchorRect 时让它像真布局过一样能返回盒子。
+      if (refCall === 1 && options.anchorRect !== undefined) {
+        return { current: { getBoundingClientRect: () => options.anchorRect } }
+      }
+      return { current: null }
+    },
   }
   const jsxStub = {
+    Fragment: Symbol.for('react.fragment'),
     jsx: (type, props) => ({ type, props }),
     jsxs: (type, props) => ({ type, props }),
   }
   const require = (id) => {
     if (id === 'react') return reactStub
     if (id === 'react/jsx-runtime') return jsxStub
+    // 面板要 portal 到 document.body，所以 react-dom 是硬依赖；给它一个能记账的替身，
+    // 让测试能断言「面板确实被搬出祖先子树」而不是留在原地。
+    if (id === 'react-dom') return { createPortal: (node, container) => ({ type: 'portal', node, container }) }
     throw new Error(`bundle 不应该 require(${id})`)
   }
   return record.factory(require)
+}
+
+/** 一份够用的读数快照，给需要真正渲染组件体的测试用。 */
+const SAMPLE_STATS = {
+  guard: {
+    grade: 'normal',
+    summary: 'ok',
+    totalMb: 32381,
+    availPhysMb: 5207,
+    availPhysMbRaw: 6231,
+    availCommitMb: 12000,
+    availCommitMbRaw: 12633,
+    reserveMb: 1024,
+    reserveConfiguredMb: 1024,
+    reserveCeilingMb: 6231,
+    baseReserveMb: 1024,
+    heavyDenyBelowMb: 1800,
+    deniedCalls: 4,
+    delayedCalls: 13,
+    capabilities: { win32: true },
+  },
+  tree: { processCount: 12, commitMb: 1433, cpuPercent: 7, treePercent: 1, top: [] },
+  heap: { heapUsedMb: 288, heapLimitMb: 4200 },
+  cpuPercent: 12,
 }
 
 test('bundle 的 id 与包名一致（serve 层按它拼 /plugins/<id>/client.js）', () => {
@@ -220,11 +272,57 @@ test('面板永远向上展开（与 DSH 上下文面板一致），空间不够
   assert.ok(squashed.maxHeight >= 120, `上方再窄也必须给可见高度，实际 ${squashed.maxHeight}`)
 })
 
-test('面板与 DSH 上下文面板叠在同一条 dock 上，层高不能互相盖住', () => {
+test('面板 portal 到 document.body：留在原位就会被侧边栏的层叠上下文压住', () => {
   const exported = materialize()
-  // 上下文面板在 dsh-client-ui-conversation 里写的是 z-index:1100。
-  // 我们比它高一层，否则两块面板同时打开时我们的会被它压住（看起来像「没打开」）。
+  // z-index 只在**自己所在的**层叠上下文里排序。锚点祖先里至少有两处建了层叠上下文：
+  // composerSeat（z-index:9 + will-change:transform）和 better-sidebar 的
+  // [data-dsh-panel-host]（z-index:25; position:fixed）。所以无论给面板多高的 z-index，
+  // 只要它还在那棵子树里，就永远比不过 25。DSH 上下文面板就是靠 portal 出去的。
+  const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
+  assert.ok(source.includes("from 'react-dom'"), '必须从 react-dom 取 createPortal')
+  assert.ok(
+    source.includes('createPortal(panel, document.body)'),
+    '面板必须挂到 document.body，否则受锚点祖先的层叠上下文约束',
+  )
+  // 面板不能再嵌在读数条那个 span 的 children 里 —— 嵌着就等于没搬出去。
+  assert.ok(
+    !/className: 'RGpill_anchor'[\s\S]{0,400}RGpill_panel/.test(source),
+    '面板不能留在 RGpill_anchor 的子树里',
+  )
+  // 上下文面板写的是 z-index:1100，我们高一层；两者都在 body 下，这个比较才有意义。
   assert.ok(exported.CSS.includes('z-index:1101'), '面板 z-index 必须高于上下文面板的 1100')
+})
+
+test('根节点是 Fragment：flex item 仍是那个 span，portal 不占用 dock 的位子', () => {
+  const fakeBody = { tag: 'body' }
+  const original = { document: globalThis.document, window: globalThis.window }
+  globalThis.document = { body: fakeBody }
+  globalThis.window = { innerWidth: 1600, innerHeight: 900 }
+  try {
+    // useState 依次是：stats → open → 其余（默认值）。第一个必须给快照，否则组件直接
+    // `return null`，测不到面板。锚点给一个真实布局盒，定位才有意义。
+    const exported = materialize({
+      states: [SAMPLE_STATS, true],
+      anchorRect: { top: 800, bottom: 836, left: 500, right: 900 },
+    })
+    const tree = exported.StatusPill({ intervalMs: 2000, t: (key) => key })
+    // 根必须是 Fragment（不是 div）：slot 外壳是 display:contents，根节点直接成为 dock 的
+    // flex item，靠 CSS `order:1` 越过上下文环。换成 div 会多一层、order 也跟着变。
+    assert.equal(tree.type, Symbol.for('react.fragment'), '根节点必须是 Fragment')
+    const [anchor, portal] = tree.props.children
+    assert.equal(anchor.type, 'span')
+    assert.equal(anchor.props.className, 'RGpill_anchor', '锚点仍是唯一的 flex item')
+    assert.equal(portal.type, 'portal', '第二个孩子必须是 portal')
+    assert.equal(portal.container, fakeBody, 'portal 目标必须是 document.body')
+    assert.equal(portal.node.props.className, 'RGpill_panel', 'portal 里装的是面板本身')
+    // 面板定位锚 bottom（向上展开），不出现 top ——这是「盖住输入框」那次的回归点。
+    const style = portal.node.props.style
+    assert.equal(style.top, undefined, '面板不能从上方定位（那会变成向下展开）')
+    assert.ok(typeof style.bottom === 'number' && style.bottom > 0, '面板必须锚 bottom 向上展开')
+  } finally {
+    globalThis.document = original.document
+    globalThis.window = original.window
+  }
 })
 
 test('预占上限的文案与代码一致：上限是「此刻可用物理内存」，不是「空闲 − critical」', () => {

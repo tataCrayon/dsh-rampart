@@ -316,8 +316,7 @@ node scripts\launch.mjs --cap 12000 --low-priority
 
 **面板永远向上弹，与 DSH 自己的上下文面板同一个方向。** 那是位置语义，不是随便挑的：
 它就在 `插件市场 / 上下文环` 这条 dock 上，紧挨着同源的上下文面板（`dsh-client-ui-conversation`
-里的 `*_panel`，`z-index:1100`），用户对「点一下从上面弹出」是有预期的。我们的面板用
-`z-index:1101`，比它高一层，两块同时打开时不会互相压住。
+里的 `*_panel`，`z-index:1100`），用户对「点一下从上面弹出」是有预期的。
 
 定位不要只靠「往上平移」：早先写的是 `top: rect.top - 8` + `translateY(-100%)`，
 窗口一矮 `top` 就是负数，上半截落在屏幕外，用户看到的是「点了一下什么都没出来」。
@@ -328,6 +327,14 @@ node scripts\launch.mjs --cap 12000 --low-priority
 `overflow-y:auto` + `overscroll-behavior:contain` 在面板内部滚动。2026-11-17 那版
 一度改成「上方放不下就向下展开」，结果面板一键盖住输入框 —— 那不是位置，是遮挡，
 已经改回并写进单测（`test/client-contract.test.mjs`）。
+
+> **面板必须 `createPortal` 到 `document.body`。** 只写 `position:fixed` 是不够的：
+> `z-index` 只在**自己所在的层叠上下文**里排序，越不过祖先。锚点上方至少有两处建了
+> 层叠上下文 —— `composerSeat`（`z-index:9` + `will-change:transform`）和
+> better-sidebar 的 `[data-dsh-panel-host]`（`z-index:25; position:fixed`）。留在原位时，
+> 面板上的 `z-index:1101` 只是那个 `9` 里面的 `1101`，跟 `25` 没法比，于是被侧边栏整块盖住
+> （2026-11-18 用户实测）。DSH 自己的上下文面板就是 `createPortal(..., document.body)`，
+> 我们照做；搬出祖先之后 `position:fixed` + `z-index:1101` 才真的按视口算。
 
 ### 面板里的条：一根条回答「整机被谁吃了」
 
@@ -710,7 +717,8 @@ npm run verify:pill
 | 面板上「保存失败：not found」 | 看起来像插件坏了 | `not found` 是宿主 webserver 的 **fallback** 文案：说明请求没走到我们的路由（宿主还在跑没这条路由的旧代码）。现在失败文案带状态码并按层解释（403 围栏 / 404 路由缺失 / 501 能力缺失 / 405 方法），不再原样回显底层措辞 |
 | **点读数条「没反应」/ 面板只露出下半截**（0.3.2 修） | 窗口一矮，点开像什么都没发生 | 定位是 `top: rect.top - 8` + `translateY(-100%)`：面板高 700~780px，窗口不够高时 `top` 变成负数，上半截跑到视口外，且 CSS 没有 `max-height`/`overflow`。现在由 `panelPlacement()` 只锚 `bottom` 向上、`max-height` 取上方剩余空间、四周留 12px，内容超出面板内部滚动 |
 | 面板说明写「上限 = 空闲 − critical」，实际能填更多 | 以为超过文案的数就是越界 | 那是 0.3.1 之前错误公式的残留文案。`reserveCeilingMb()` 的上限就是**当前空闲**（再受 8192 MB 天花板）。文案已改，并有单测断言它不再提 critical 减法 |
-| **面板向下弹出，盖住输入框和读数条**（0.3.2 走了一次弯路） | 想点开看读数，结果整块挡住输入框 | 修「负坐标」时顺手加了个「下方更宽敞就向下展开」的分支 —— 方向判断错了。同一条 dock 上的 DSH 上下文面板永远向上，遮挡不是位置语义。改成**只锚 `bottom` 向上**，空间不够只压 `max-height` 并在面板内部滚动；单测直接断言「任何输入都不出现 `top`」。顺带把 `z-index` 抬到 1101，压在上下文面板（1100）之上 |
+| **面板向下弹出，盖住输入框和读数条**（0.3.2 走了一次弯路） | 想点开看读数，结果整块挡住输入框 | 修「负坐标」时顺手加了个「下方更宽敞就向下展开」的分支 —— 方向判断错了。同一条 dock 上的 DSH 上下文面板永远向上，遮挡不是位置语义。改成**只锚 `bottom` 向上**，空间不够只压 `max-height` 并在面板内部滚动；单测直接断言「任何输入都不出现 `top`」 |
+| **面板被侧边栏整块盖住**（0.3.3 修） | 点开面板，右半边被侧边栏压住 | `z-index:1101` 没生效不是数值不够，是**层叠上下文**：面板留在 `composerSeat`（`z-index:9` + `will-change:transform`）和 better-sidebar 宿主（`z-index:25`）的子树里，1101 只是那个 9 内部的排序。DSH 上下文面板不中招是因为它 `createPortal` 到 `document.body`。改成 portal 出去，`position:fixed` + `z-index:1101` 才按视口算 |
 
 ---
 
