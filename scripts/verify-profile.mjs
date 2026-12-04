@@ -170,5 +170,15 @@ check(
 check(typeof payload.heavyGrade === 'string', `带重活视角等级（${payload.heavyGrade}）`)
 check(payload.reserveMb > 0, `预占额度取到了默认值（${payload.reserveMb} MB）`)
 
+// 0.4.0 硬顶层：插件**只读**状态文件，从不自己建 Job。这里断言的是
+// 「字段在真 profile 里出现在读数里，且没有硬顶时如实报 active=false」。
+// 少了它，面板上的「内存硬顶」那一行就会因为字段缺失而整行不显示 ——
+// 用户会以为功能没做，其实是工具输出漏了。
+check(payload.hardcap !== undefined, '读数里带 hardcap 字段')
+check(
+  payload.hardcap?.active === false || payload.hardcap?.active === true,
+  `hardcap.active 是布尔（${payload.hardcap?.active}）`,
+)
+
 console.log(`\n读数：${payload.summary}`)
 console.log(process.exitCode ? '\n结果：FAIL' : '\n结果：PASS — 插件在真实 profile 里拦住重活，且副作用未发生')

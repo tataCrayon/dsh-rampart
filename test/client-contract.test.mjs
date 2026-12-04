@@ -508,3 +508,118 @@ test('失败文案不把底层措辞直接贴出来（「not found」会被误�
   assert.match(exported.describeFailure({ ok: false, status: 501 }), /版本不支持/)
   assert.equal(exported.describeFailure({ ok: false }), '未知错误')
 })
+
+// ---------------------------------------------------------------------------
+// 0.4.0 预算面板：这三段文案回答的是「DSH 会不会把自己压死」，
+// 而 0.3.x 的面板只能回答「水位线画在哪」。写错的表现不是崩溃，是误导。
+// ---------------------------------------------------------------------------
+
+test('面板必须给出「预算用了几成」与「还能并几条重活」', () => {
+  const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
+  assert.ok(source.includes('guard.budget'), '必须有 DSH 预算这一行')
+  assert.ok(source.includes('guard.concurrency'), '必须有重活并发这一行')
+  assert.ok(source.includes('guard.cpuValue'), '必须有 CPU 分级这一行（整机与 DSH 两个口径）')
+  assert.ok(source.includes('guard.budgetDerived'), '「按系统余量推导」与「用户设了上限」必须分开说')
+  assert.ok(source.includes('guard.budgetCapped'), '被系统余量夹住时必须解释，否则用户以为配置没生效')
+  assert.ok(source.includes('guard.budgetOver'), '已超预算必须显眼报出来')
+})
+
+test('预算行必须标出「只算不拦」：observe / off 下数字是真的，拦截是不存在的', () => {
+  const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
+  // 没有这一句时最坏的情况是这样：用户把模式设成 observe，看到「已超 2048 MB」，
+  // 以为护栏坏了或者机器要炸，然后去关插件 —— 而实际上那一刻什么都没拦。
+  // 数字和「会不会拦」是两件事，必须分开说。
+  assert.ok(source.includes('guard.budgetObserve'), 'observe 模式要有「只算不拦」的标注')
+  assert.ok(source.includes('guard.budgetOff'), 'off 模式要说清预算没参与判定')
+  assert.ok(
+    source.includes("guard?.budgetMode === 'observe'"),
+    '模式判定要读 guard.budgetMode（宿主的真实配置），不能在客户端猜',
+  )
+})
+
+test('预算值不自带 MB 单位：formatMb 已经带单位了，模板里再写一个是「6.0 GB MB」', () => {
+  const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
+  // `formatMb` 对 <1024 返回 `860 MB`、对 ≥1024 返回 `3.6 GB`。
+  // 所以模板里只能有 `{size}`，不能再拼 `MB` —— 这条是真看截图发现的：
+  // 面板当时显示「2.4 GB / 6.0 GB MB（41%）」。
+  const zh = /'guard\.budgetValue': '([^']*)'/.exec(source)
+  assert.ok(zh !== null, '中文模板必须存在')
+  assert.ok(zh[1].includes('{size}'), '要用 {size} 占位符承接 formatMb 的输出')
+  // `used` / `cap` / `size` 全都是 `formatMb` 的输出，本身已带单位，
+  // 所以整条模板里不该出现任何裸 `MB`。
+  assert.equal(zh[1].includes('MB'), false, `模板里不该再写 MB（现在：${zh[1]}）`)
+})
+
+test('预算行的备注另占一行（塞进值里会把左边的标签挤成两行）', () => {
+  const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
+  // 截图里「DSH 预算」被挤成两行、备注在右边折成一小坨，就是因为它跟值同处一个
+  // flex 行。备注是解释性文本，本来就该独占一行。
+  assert.ok(source.includes('RGpill_stack'), '要有能堆叠「一行值 + 一行备注」的容器')
+  assert.ok(source.includes("className: 'RGpill_stack'"), '预算行要用这个容器')
+  assert.ok(source.includes('.RGpill_stack{display:block}'), '它是块级容器，不是 flex 行')
+})
+
+test('并发额度的三个状态必须分开说：不限制 / 0 / n', () => {
+  const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
+  // `null` = 没开并发闸（用户可以并行跑）；0 = 此刻一条不放。混成一句「并发 0」，
+  // 用户会以为护栏坏了。这条断言守的就是这个区分。
+  assert.ok(source.includes('guard.concurrencyOff'), 'null 必须有「不限制」的说法')
+  assert.ok(source.includes('guard.concurrencyZero'), '0 必须说清「此刻不放行，等余量回升」')
+  // 判据是 `typeof effective !== 'number'`：它同时排掉 `null`/`undefined`/其它非数字，
+  // 比 `effective === null || effective === undefined` 更严 —— 关键是**不能靠 falsy 合并**
+  // （`!effective` 会把 0 也吞掉，那正是「并发 0」被说成「不限制」的来源）。
+  assert.ok(
+    source.includes("typeof effective !== 'number'"),
+    'null 与 0 必须在代码里就被分开判断，不能靠 falsy 合并',
+  )
+  assert.ok(
+    !/if \(!effective\)/.test(source) && !/effective \|\|/.test(source),
+    '不许出现 `!effective` / `effective ||` 这类把 0 当空的写法',
+  )
+  // `null` 分支里不能再写「上限 0」—— 并发闸退出时 max 这个数没有意义。
+  assert.ok(source.includes('guard.concurrencyOffNote'), '不介入时要有专门的说明，不能复用带上限那句')
+})
+
+test('并发行必须说出「谁先到底」：否则用户会去拧一个没生效的旋钮', () => {
+  const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
+  // 面板原先只写 `1 条（上限 3）`，用户的第一反应是「上限没生效」，
+  // 于是去改 maxConcurrency —— 而真实原因几乎总是内存或 CPU 先到底。
+  assert.ok(source.includes('function concurrencyRow'), '并发行要单独一个函数')
+  assert.ok(source.includes('guard.concurrencyCpuBound'), 'CPU 侧到底要明说')
+  assert.ok(source.includes('guard.concurrencyMemoryBound'), '内存侧到底要明说')
+  assert.ok(
+    source.includes('effective < max'),
+    '只有在真的被卡住时才提示「谁先到底」（effective ≥ max 说明还有余量）',
+  )
+  assert.ok(
+    source.includes('maxConcurrency'),
+    '备注里要写出可调的那个字段名，用户才知道改哪儿',
+  )
+})
+
+test('逃逸与自检状态必须画在面板上（否则用户以为护栏在拦，实际早放手了）', () => {
+  const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
+  assert.ok(source.includes('guard.safeModeValue'), '安全模式要有文案')
+  assert.ok(source.includes('guard.selfCheckValue'), '矛盾自检要有文案')
+  assert.ok(source.includes('escapes?.safeMode === true'), '安全模式为 true 时才显示这一行')
+  assert.ok(source.includes('escapes?.selfCheckOpen === true'), '自检打开时才显示这一行')
+})
+
+test('硬顶的四种状态必须分开说：没配 / 未生效 / 心跳过期 / 生效中', () => {
+  const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
+  // 硬顶是本插件唯一「显示绿色但其实已经没了」也不会有人发现的东西：
+  // 守夜进程被误杀后状态文件还在，里面写着上限。四态混成一句就是误导。
+  assert.ok(source.includes('guard.hardcapActive'), '生效中要报上限与覆盖率')
+  assert.ok(source.includes('guard.hardcapInactive'), '配了但没跑起来必须明说「未生效」')
+  assert.ok(source.includes('guard.hardcapStale'), '心跳过期必须说「守夜进程可能已退出」')
+  assert.ok(
+    source.includes("hardcap.stale === true"),
+    '过期判定要在代码里显式分支，不能与 active 合并成 falsy',
+  )
+  assert.ok(
+    source.includes('RGpill_alarm'),
+    '未生效/过期时必须换颜色示警 —— 与「生效中」同一个颜色等于没告警',
+  )
+  // 覆盖率必须报分子分母：「已覆盖」这种说法在新进程还没轮到重扫时会撒谎。
+  assert.ok(source.includes('{covered}/{total}'), '覆盖率必须报分数，不能只说「已覆盖」')
+})

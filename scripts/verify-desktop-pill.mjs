@@ -226,6 +226,33 @@ try {
     // 面板要靠基线判断「当前值是不是面板调过的」，靠 persisted 判断「能不能重置」
     check(typeof stats.guard?.baseReserveMb === 'number', `带 patch 基线（${stats.guard?.baseReserveMb} MB）`)
     check(stats.guard?.reservePersisted === true, '预占可落盘（有 profile 目录）')
+
+    // ---- 0.4.0 预算层：这三组数必须一路走到浏览器 ----
+    // 少了任何一组，面板上对应那一行就整行不显示 —— 用户会以为功能没做，
+    // 实际只是路由漏了字段。断言「字段存在且形状对」，不钉具体数值
+    // （这个 profile 用默认配置，数值跟着机器走）。
+    check(
+      typeof stats.guard?.budgetMode === 'string',
+      `带 budgetMode（${stats.guard?.budgetMode}）`,
+    )
+    check(
+      typeof stats.guard?.budget?.memoryMb === 'number' && stats.guard.budget.memoryMb > 0,
+      `带预算读数（${stats.guard?.budget?.memoryMb} MB）`,
+    )
+    check(
+      stats.guard?.concurrency !== undefined && 'effective' in stats.guard.concurrency,
+      `带并发额度（生效 ${stats.guard?.concurrency?.effective}）`,
+    )
+    check(
+      typeof stats.guard?.cpu?.percent === 'number',
+      `带 CPU 读数（整机 ${stats.guard?.cpu?.percent}%）`,
+    )
+    // 硬顶：这个 profile 不该有墙，所以断言的是「如实报 false」。
+    // 反过来（有墙却报 false）才是真故障，但那种情况由 verify:hardcap 覆盖。
+    check(
+      stats.guard?.hardcap !== undefined && stats.guard.hardcap.active === false,
+      `没有硬顶时如实报 active=false（${stats.guard?.hardcap?.active}）`,
+    )
   }
 
   const gcResponse = await fetch(`${base}/rampart/api/gc`, { method: 'POST', headers: { cookie } })

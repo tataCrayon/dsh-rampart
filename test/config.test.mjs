@@ -105,3 +105,32 @@ test('预占额度默认 1024 MB，0 表示关闭，负数被拒', () => {
   assert.ok(check({ reserveMemoryMb: -1 }).issues, '负数没有意义，应当拒绝')
   assert.ok(check({ reserveMemoryMb: '1024' }).issues, '字符串不做隐式强转（与其它数值字段一致）')
 })
+
+test('硬顶配置默认全关，且新装的用户不会被它影响', () => {
+  const value = check({}).value
+  assert.equal(value.hardCapEnabled, false, '硬顶默认必须关闭')
+  assert.equal(value.hardCapMemoryMb, 0)
+  assert.equal(value.hardCapCpuPercent, 0)
+  assert.equal(value.hardCapSoftBelowMb, 512, '默认留 512 MB 缓冲')
+  assert.equal(value.hardCapRefreshMs, 3000)
+})
+
+test('硬顶必须高于软预算：低了就拒绝加载，不是静默取默认值', () => {
+  // 撞上 Job 硬顶 = `FATAL ERROR: Committing semi space failed` + 退出码 134，
+  // 拿不到可捕获异常。所以「硬顶低于软线」必须在加载期就说出来 ——
+  // 静默改成默认值会让用户以为配置生效了。
+  const bad = check({ dshMemoryCapMb: 8000, hardCapMemoryMb: 8200 })
+  assert.ok(bad.issues !== undefined, '8200 < 8000 + 512 必须被拒')
+  assert.equal(bad.issues[0].path[0], 'hardCapMemoryMb')
+  assert.match(bad.issues[0].message, /8512/, '错误消息要写出算出来的下界，人才知道该填多少')
+
+  assert.ok(check({ dshMemoryCapMb: 8000, hardCapMemoryMb: 8512 }).issues === undefined, '正好等于下界要放行')
+  assert.ok(check({ dshMemoryCapMb: 8000, hardCapMemoryMb: 12_000 }).issues === undefined)
+})
+
+test('没显式设软预算时不做硬顶交叉校验（否则换台小内存机器就加载失败）', () => {
+  // `dshMemoryCapMb: 0` 表示「按运行时 totalMb 推导」，推导值写进静态校验
+  // 会让同一份配置在不同机器上表现不同 —— 那比不校验更糟。
+  assert.ok(check({ hardCapMemoryMb: 2048 }).issues === undefined)
+  assert.ok(check({ dshMemoryCapMb: 0, hardCapMemoryMb: 2048 }).issues === undefined)
+})

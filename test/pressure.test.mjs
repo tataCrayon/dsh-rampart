@@ -11,11 +11,13 @@ import assert from 'node:assert/strict'
 
 import {
   GradeTracker,
+  MAX_RESERVE_MB,
   applyReserve,
   decideCall,
   gradeOf,
   heavyThresholds,
   isHeavyTool,
+  normalizeCeiling,
   normalizeSnapshot,
   reserveCeilingMb,
   wildcardToRegExp,
@@ -261,4 +263,29 @@ test('decideCall：没开预占时不说预占的事', () => {
   const decision = decideCall({ grade: 'critical', toolName: 'pwsh', policy, snapshot: applyReserve(snap(800), 0) })
   assert.equal(decision.action, 'deny')
   assert.ok(!decision.reason.includes('预占'))
+})
+
+test('normalizeCeiling：Infinity 必须变成有限数，否则工具输出会被整条拒绝', () => {
+  // `JSON.stringify(Infinity)` 得到 `null`，而 DSH 的工具输出校验对「序列化一次就变样」
+  // 的值是**整条拒绝**：`resource_guard` 不是少个字段，而是直接报
+  // `value is not lossless JSON`。踩过一次 —— 能力层不可用时快照里没有 totalMb，
+  // 上限退回 Infinity，于是观测模式下这个工具完全不可用。
+  assert.equal(normalizeCeiling(Number.POSITIVE_INFINITY), MAX_RESERVE_MB, '没有天花板时用固定上限兜住')
+  // `-Infinity` / `NaN` 都是「不该出现的输入」，一律回落到固定上限 ——
+  // 夹成 0 会让面板上的上限变成「此刻一点都不能预占」，那是另一个谎。
+  assert.equal(normalizeCeiling(Number.NEGATIVE_INFINITY), MAX_RESERVE_MB)
+  assert.equal(normalizeCeiling(Number.NaN), MAX_RESERVE_MB)
+  assert.equal(normalizeCeiling(3456), 3456)
+  assert.equal(normalizeCeiling(-5), 0, '负数没有意义')
+  assert.equal(normalizeCeiling(3456.7), 3456, '取整，与其它 MB 字段一致')
+})
+
+test('reserveCeilingMb：读不到总量时上限退化成固定天花板，不是 Infinity', () => {
+  // 纯函数层保留 `Infinity` 这个中性元（`Math.min` 的用法），由 `normalizeCeiling`
+  // 在对外边界收口。这条断言两侧都钉住，免得以后有人「顺手」把收口删掉。
+  const unknown = reserveCeilingMb({ totalMb: 0, availPhysMb: 0 }, Number.POSITIVE_INFINITY)
+  assert.equal(unknown, Number.POSITIVE_INFINITY)
+  assert.equal(normalizeCeiling(unknown), MAX_RESERVE_MB)
+  assert.equal(reserveCeilingMb({ totalMb: 32768, availPhysMb: 5000 }, Number.POSITIVE_INFINITY), 5000)
+  assert.equal(reserveCeilingMb({ totalMb: 32768, availPhysMb: 9000 }, 8192), 8192, '固定天花板优先')
 })

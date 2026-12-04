@@ -77,7 +77,78 @@ export interface GuardConfig {
   heavyTools: string[]
   /** 通配匹配的重活工具名。 */
   heavyPatterns: string[]
+
+  // ---- 0.4.0 预算层 ----
+
+  /**
+   * 预算模式。升级后默认 `off`，行为与 0.3.3 完全一致。
+   *
+   * - `off`：只看「水位线 + 等级」，不算预算、不做并发闸（0.3.x 语义）
+   * - `observe`：算预算与并发额度并显示，但**不拦**
+   * - `enforce`：预算、并发闸、限速、CPU 分级全部生效
+   */
+  budgetMode: 'off' | 'observe' | 'enforce'
+  /** DSH 整树提交内存预算（MB）；0 = 由 `systemReserveMb` / `systemReserveRatio` 推导。 */
+  dshMemoryCapMb: number
+  /** 留给系统与其它应用的固定量（MB）；0 = 按 `systemReserveRatio` 推导。 */
+  systemReserveMb: number
+  /** `systemReserveMb` 为 0 时按总内存取的比例，默认 0.35（必须 < 1）。 */
+  systemReserveRatio: number
+  /** DSH 整树 CPU 预算（整机百分比）；0 = 不按「我们自己占了多少」判定。 */
+  dshCpuPercent: number
+  /** 整机 CPU 到此刻进入 warn；0 = 关闭这一项。 */
+  cpuWarnPercent: number
+  /** 整机 CPU 到此刻进入 critical（并发收到下限）；0 = 关闭。 */
+  cpuCriticalPercent: number
+  /** 单条重活的预算占用估计（MB），并发闸用它把余量换算成条数。 */
+  heavyCostMb: number
+  /** 余量低于此值时一条重活也不放（与 `heavyCostMb` 取较大者）。 */
+  headroomFloorMb: number
+  /** 压力下的并发下限（必须 >= 1 且 <= maxConcurrency）。 */
+  minConcurrency: number
+  /** 并发闸上限；0 = 不介入（`effective` 报 null，而不是「不许跑」）。 */
+  maxConcurrency: number
+  /** 并发满时排队上限（ms），到点按拒绝返回；0 = 不排队直接拒。 */
+  queueTimeoutMs: number
+  /** warn 等级下每秒放行几条重活；0 = 关掉限速（**不是**禁掉重活）。 */
+  warnRatePerSec: number
+  /** 令牌桶容量。 */
+  warnBurst: number
+  /** 趋势判定的观察窗口（ms）。 */
+  trendWindowMs: number
+  /** 内存下降多快算 warn（MB/分钟）；0 = 关闭趋势判定。 */
+  trendDropMbPerMin: number
+  /** 同一原因的连续拒绝在这个窗口内只计一次（面板计数用）。 */
+  denyCooldownMs: number
+  /** 快照过期阈值（ms）。 */
+  staleAfterMs: number
+  /** 逃逸文件名（相对 profile 根）：存在即停用强制、只保留读数。 */
+  escapeFile: string
+  /** 是否允许独立守夜进程 `rampartd` 施加 Job 硬顶（插件自己永不建 Job）。 */
+  hardCapEnabled: boolean
+  /** 整树提交内存硬顶（MB）；0 = 由 `rampartd` 按总内存估算。 */
+  hardCapMemoryMb: number
+  /** CPU 硬限（整机百分比）；0 = 不设。信息类 15，`CpuRate` 单位是百分之一百分比。 */
+  hardCapCpuPercent: number
+  /** 守夜进程的成员重扫间隔（ms）。 */
+  hardCapRefreshMs: number
+  /** 软预算与硬顶之间必须留出的余量（MB），跨字段校验用。 */
+  hardCapSoftBelowMb: number
 }
+
+/**
+ * 永不被拦、永不被限速、永不排队的保命工具。
+ *
+ * 顺序在门禁里是**第一**判据：命中就直接放行，不读读数、不看等级。
+ * 压力大时「取消子代理」和「让模型汇报」都是降压动作，不能被自己的护栏挡住。
+ */
+export declare const LIFELINE_TOOLS: readonly string[]
+
+/** 默认重活名单。 */
+export declare const DEFAULT_HEAVY_TOOLS: readonly string[]
+
+/** 判定一个工具是否属于保命集合。 */
+export declare function isLifelineTool(toolName: string): boolean
 
 /** 压力等级。 */
 export type Grade = 'normal' | 'warn' | 'critical'

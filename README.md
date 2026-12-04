@@ -1,32 +1,101 @@
 # dsh-rampart
 
-给 DeepSeek Harness 加一层**内存压力护栏**：机器快被吃穿时先踩刹车，而不是等它卡死。
-CPU 占比只显示、不参与分级 —— `gradeOf()` 只看四个内存阈值，见下文「分级依据」。
+> **AI 编码助手最贵的崩法不是报错，是它把自己和你的电脑一起吃穿。**
+> 你在等它干活，它在等内存，最后两边都没结果 —— 而且会话没了。
 
-> **rampart** = 城墙的外围防御墙。采样压力、到线就拦重活、真到缺内存时把宿主降到 below-normal ——
-> 都是在机器被压垮之前筑一道墙。
+给 DeepSeek Harness 加一层**资源预算护栏**：你说「DSH 最多用 8 GB / 最多占 60% CPU」，
+它据此把闸门一路收紧 —— 先减速、再收窄并发、再拒重活，最后才是可选的硬墙。
 
-两层，各管一件事：
+---
 
-| 层 | 干什么 | 在哪 |
+## 它解决的四个痛点
+
+### 1. 「跑到一半整台机器卡死，任务也没了」
+
+**症状**：一个任务里扇出 8 个子代理 + 十几个 `pwsh`，可用内存从 4 GB 掉到 200 MB，
+鼠标开始一顿一顿，DSH 窗口点不动，最后要么白屏、要么 `FATAL ERROR` 退出。
+**你丢了什么**：一整轮已经跑完的中间结果。
+
+**根因**：DSH 的并发是**固定值** —— `maxParallelToolCalls` 默认 10、`maxActiveSubagents` 默认 8，
+它根本不知道这台机器还剩多少。机器越紧，它发得越欢。
+
+**这道护栏做什么**：每轮采样算「还能再放几条重活」，把并发**动态收窄**到 0~4；
+余量不够时不让新重活起跑，而不是等整机掉到红色。
+
+### 2. 「卡死的时候，连让它收尾都做不到」
+
+**症状**：内存真见底时你让模型「停一下、先汇报、把文件写出来」，它也做不到 ——
+`read` / `write` 也被同一个闸门拦了。护栏比崩溃更早地杀死了这次任务。
+
+**根因**：大多数「资源保护」实现把限额当成一把总闸。
+
+**这道护栏做什么**：一份**保命集合**（`read`/`write`/`todo_write`/`interrupt_agent`/`resource_guard`）
+在任何等级下都短路放行、零延迟。护栏的职责是让 harness **降级**，不是让它闭嘴。
+
+### 3. 「不知道到底是谁吃的」
+
+**症状**：DSH 说内存不足，任务管理器说还有 3 GB 空闲。是 DSH 自己（Electron 的 renderer）
+吃的，还是你开的浏览器和 IDE？没有这个答案，调什么参数都是猜。
+
+**这道护栏做什么**：输入框下方一条读数（`CPU 12% · DSH 1.2 GB`），点开是一根**分段占比条**：
+「整机已用 / 这里面 DSH 占了多少 / 还剩多少」共用同一个分母。
+数据由浏览器直接打宿主本地路由取得，**不进模型上下文、不花钱、不刷对话**。
+
+### 4. 「崩了就崩了，没有任何证据」
+
+**症状**：撞上内核硬顶时 Node 只吐一句 `FATAL ERROR: Committing semi space failed`，
+退出码 134，**拿不到任何可捕获的异常**，没有任何日志告诉你是在第几个子代理上撞的。
+
+**这道护栏做什么**：三层设防 —— 软预算（可纠正的拒绝）永远**低于**可选硬顶（不可纠正的
+杀进程）；趋势预判在「绝对值还没越线但掉得飞快」时就提前收窄；还有一条 `rampart.safe`
+逃逸文件，出问题一条命令就能让强制全部停手。
+
+---
+
+## 一个例子
+
+同一个任务（扇出 8 个子代理），装上之前 / 之后。护栏自己只管**重活**的额度，
+默认 `maxConcurrency: 4`（DSH 自带的 `maxParallelToolCalls` 默认 10，护栏在它**之前**再收一道）：
+
+| 时刻 | 没有护栏 | `budgetMode: enforce` |
 |---|---|---|
-| **插件**（软） | 采样可用内存 → 分 normal/warn/critical → 降优先级、钉核、拦重活、给模型读数据；并可画一条**预占线**，重活不得把空闲用到线下 | `lib/` |
-| **启动壳**（硬） | 给整棵 Electron 进程树套 Job Object 内存硬顶，撞上就被系统拒绝 | `scripts/launch.mjs` |
+| 起第 1 个：可用内存 4.0 GB | 发 | 发，额度 4 |
+| 起第 3 个：可用内存 1.2 GB | 发 | 额度收到 **2**（余量 ÷ `heavyCostMb`），第 3、4 个排队 |
+| 可用内存 700 MB | 继续发 | 新重活**被拒**，模型收到一句人话：现在为什么不能跑 |
+| 可用内存 300 MB | 整机换页，窗口点不动 | 重活额度 **0**；但 `read`/`write`/`todo_write` 照常，模型能收尾并汇报 |
+| 结果 | 会话丢失，中间结果全没了 | 你拿到了已完成部分 + 一句「剩下 5 个没跑」 |
 
-外加**输入框下方的一条读数**（`CPU 12% · DSH 1.2 GB`），排在 DSH 自己的上下文占用环
-**右边**；点开是面板，用一根分段占比条回答「整机被谁吃了」，带一个「释放内存」按钮
-和一个**预占额度滑杆**（把最后一块内存留给 `read`/`write`/汇报，重活先被拦）。
-数据不走模型，是浏览器直接打宿主路由取的本机读数。
+> 那个「一句人话」很重要：拒绝不是抛一个空错误，而是把**当前读数、拦截线、
+> 该调哪个参数**一起给模型 —— 它才能改做轻活，而不是原地重试八遍。
+
+---
+
+## 三层能力
+
+| 层 | 干什么 | 在哪 | 默认 |
+|---|---|---|---|
+| **插件**（软，可纠正） | 采样可用内存 + 整树 CPU → 分 normal/warn/critical → 降优先级、拦重活、按预算收窄并发与速率、给模型读数据 | `lib/` | `budgetMode: off`（= 0.3.x 水位线行为） |
+| **启动壳**（硬，启动时施加） | 给整棵 Electron 进程树套 Job Object 内存硬顶，撞上就被内核拒绝 | `scripts/launch.mjs` | 不用就不生效 |
+| **`rampartd`**（硬，可事后附加） | 给**已经在跑**的整树附加内存/CPU 硬顶，句柄一关即撤，**不杀 DSH** | `scripts/rampartd.mjs` | 关 |
+
+> **软层默认开、硬层默认关**，因为两者的错误代价差一个数量级：软层调错了最多「多拦几条」，
+> 一步能调回来；硬层撞上了就是不可捕获的退出。所以硬顶必须由你亲手决定。
+
+## 装法（暂时走 tarball，不走 npm）
 
 ```powershell
-dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.3.1/dsh-rampart.tgz
+dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.4.0/dsh-rampart.tgz
 ```
 
-> **还没发 npm，所以装法用 tarball URL，不要用 `add dsh-rampart`。**
-> 名字形式要先过 registry，而现在 `registry.npmjs.org/dsh-rampart` 是 404。
+> **为什么不是 `dsh plugin add dsh-rampart`。** 本机的 `registry.npmjs.org` 是通的
+> （`npm ping` 200/PONG，`PUT` 也真能到达服务端），但 `www.npmjs.com` 被 Cloudflare
+> managed challenge 挡住（403），而「在浏览器里点授权」那一步恰好只能走它。
+> 换句话说：**不是网络不通，是缺一个 token**。拿到 token 后一条命令就能发，见
+> [`PUBLISHING.md`](PUBLISHING.md) §3。
+>
 > 也不要退回 `add github:tataCrayon/dsh-rampart` —— npm 会把它解析成
-> `ssh://git@github.com/...`，没配 GitHub SSH 密钥的人会直接
-> `Permission denied (publickey)`。上面的 tarball 走 HTTPS，不需要任何凭证。
+> `ssh://git@github.com/...`，没配 GitHub SSH 密钥的人直接 `Permission denied (publickey)`。
+> 上面的 tarball 走 HTTPS，不需要任何凭证。
 
 > ⚠️ 与 npm 上已存在的 `dsh-resource-guard`（另一个作者的本地模型内存信号量插件）
 > **不是同一个东西**。本插件原名就是那个，为避让而改名。
@@ -53,23 +122,35 @@ dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/
 
 ---
 
-## 装法
+## 从源码安装（改代码/本机开发用）
 
-### 插件
+上面那条 tarball 是给使用者的。如果你想改代码，走下面这条 —— 它让 profile 直接链到本仓库。
 
-插件是普通 cordis 插件，两种装法。
-
-**A. 按包名装（推荐，能被 Plugin Manager 管到）**
+**A. 按包名挂（推荐，能被 Plugin Manager 管到）**
 
 ```powershell
 # 1) 把本目录链进 profile 的 node_modules
 $profile = "D:\Users\zigang.wang\.dsh\profiles\desktop"
 cmd /c mklink /J "$profile\node_modules\dsh-rampart" "D:/Projects/MyProjects/dsh-resource-guard"
-
-# 2) 在 profile patch 里插一行（desktop profile 的这一行已存在，追加到末尾即可）
 ```
 
-`$profile\cordis.patch.yml` 追加：
+**2) 两个地方都要写到**（加上第 1 步的 junction 一共三处），少一个插件就是不加载：
+
+```jsonc
+// $profile\package.json
+{
+  "dependencies": { "dsh-rampart": "link:D:/Projects/MyProjects/dsh-resource-guard" },
+  "dsh": { "profile": { "bundles": [ /* … */ "dsh-rampart" ] } }
+}
+```
+
+> ⚠️ **只加 `dependencies` 是不够的。** 本插件的 `cordis.patch.yml` 靠 `dsh.profile.bundles`
+> 才会被组合进来，而 `dependencies` 只负责让包能被 `import` 到。少了 bundles 那一项的表现是：
+> junction 在、包在、`node_modules` 里能读到 —— 但 `/rampart/api/stats` 是 **404**、
+> `resource_guard` 工具不存在、`cordis.patch.yml` 里那段 config 被当成「孤儿条目」静默忽略。
+> 这个坑真踩过：profile 里配置写得整整齐齐，插件其实一行代码都没跑。
+
+3) `$profile\cordis.patch.yml` 追加（bundle 会自动插这一行，手写只用于覆盖 config）：
 
 ```yaml
 - insert:
@@ -77,7 +158,7 @@ cmd /c mklink /J "$profile\node_modules\dsh-rampart" "D:/Projects/MyProjects/dsh
       name: 'dsh-rampart'
 ```
 
-桌面的 HMR 会监听 `cordis.patch.yml`，**保存后约 2 秒自动重组，不用重启应用**。
+桌面的 HMR 会监听 `cordis.patch.yml` 与 `package.json`，**保存后约 2 秒自动重组，不用重启应用**。
 
 **B. 用绝对路径直插（不想动 node_modules 时）**
 
@@ -121,6 +202,277 @@ node scripts\launch.mjs --cap 12000 --low-priority
 | `heavyPatterns` | `['job_*']` | 通配名单 |
 | `showStatusPill` | `true` | 是否挂输入框下方的读数条 + `/rampart/api/*` 路由 |
 | `statusPillIntervalMs` | 2000 | 读数条轮询间隔；低于 500 会被夹到 500 |
+
+### 预算层（0.4.0）
+
+上面那张表是**水位线**，下面这张才是「上限」。用户只需要理解两个数：
+
+```yaml
+- id: rampart
+  name: 'dsh-rampart'
+  config:
+    budgetMode: enforce          # off（0.3.x 行为）/ observe（只算不拦）/ enforce
+    dshMemoryCapMb: 8192         # DSH 最多吃 8 GB；0 = 按系统余量推导
+    dshCpuPercent: 60            # DSH 最多占整机 60% CPU；0 = 不按自己占比判定
+```
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| `budgetMode` | `off` | `off` = 0.3.x 行为；`observe` = 算并显示但不拦；`enforce` = 真拦 |
+| `dshMemoryCapMb` | 0 | DSH 整树提交内存预算；`0` = 用 `totalMb − systemReserveMb` |
+| `systemReserveMb` | 0 | 固定留给系统的量；`0` = `totalMb × systemReserveRatio` |
+| `systemReserveRatio` | 0.35 | 上式里的比例，必须 < 1 |
+| `dshCpuPercent` | 0 | DSH 整树占整机的上限（%）；`0` = 不看这个口径 |
+| `cpuWarnPercent` | 70 | 整机 CPU 到此进 warn；`0` = 关闭 |
+| `cpuCriticalPercent` | 85 | 整机 CPU 到此进 critical；`0` = 关闭 |
+| `heavyCostMb` | 512 | 单条重活的预算占用估计，并发闸用它把余量换成条数 |
+| `headroomFloorMb` | 1024 | 余量低于此值时**一条也不放**（与 `heavyCostMb` 取较大者） |
+| `minConcurrency` / `maxConcurrency` | 1 / 4 | 并发闸的上下限；`maxConcurrency: 0` = 不介入 |
+| `queueTimeoutMs` | 30000 | 并发满时最多排队多久，到点按拒绝返回 |
+| `warnRatePerSec` / `warnBurst` | 2 / 2 | warn 时的令牌桶；`0` = **关掉限速**（不是禁掉重活） |
+| `trendWindowMs` / `trendDropMbPerMin` | 20000 / 512 | 趋势判定：多久内掉多快算越线；后者 `0` = 关闭 |
+| `denyCooldownMs` | 30000 | 同因去重窗口（只影响面板计数） |
+| `escapeFile` | `rampart.safe` | 这个文件存在即停用强制（相对 profile 根） |
+| `hardCapEnabled` | `false` | 是否允许 `rampartd` 施加硬顶（插件自己永不建 Job） |
+| `hardCapMemoryMb` | 0 | 整树提交内存硬顶；`0` = 由 `rampartd` 按总内存估 |
+| `hardCapCpuPercent` | 0 | CPU 硬限（**整机**百分比）；`0` = 不设 |
+| `hardCapRefreshMs` | 3000 | 守夜进程的成员重扫间隔 |
+| `hardCapSoftBelowMb` | 512 | 软预算与硬顶之间必须留的余量（跨字段校验用） |
+
+#### 「重活并发」这三个数分别是什么，怎么调
+
+面板上是**一行值 + 一行说明**：
+
+```
+重活并发                     3 条（在飞 0）
+上限 3 条，改 cordis.patch.yml 的 maxConcurrency；此刻是 CPU 侧先到底
+```
+
+三个数来自三个不同的地方，串在一起最容易看错：
+
+| 数 | 字段 | 谁决定 | 含义 |
+|---|---|---|---|
+| `3 条` | `concurrency.effective` | 每轮采样现算 | **此刻**真的会放行几条 |
+| `上限 3` | `concurrency.max` | `maxConcurrency` | 你给的天花板，也就是这个旋钮调的数 |
+| `在飞 0` | `concurrency.inFlight` | 运行时记账 | 现在有几条重活在跑 |
+
+**要调的就是 `maxConcurrency`**，写在 profile 的 `cordis.patch.yml` 里：
+
+```yaml
+- id: rampart
+  name: 'dsh-rampart'
+  config:
+    maxConcurrency: 3      # ← 改这个数；0 = 并发闸完全不介入
+    minConcurrency: 1      # 再紧也留 1 条（否则极端情况下一条都发不出去）
+```
+
+改完保存，HMR 约 2 秒重组，面板上的「上限」直接跟着变。**不需要重启，也没有面板滑杆**
+（原因见下面「为什么预算和并发没有滑杆」）。
+
+**第一个数不一定等于上限。** 它取三者最小：
+
+```
+effective = min(maxConcurrency, 内存侧, CPU 侧)
+```
+
+- **内存侧** = `预算余量 ÷ heavyCostMb`（默认 512 MB/条）。余量 1536 MB → 3 条；余量 300 MB → **0 条**（连一条都放不下，放就是赌博）；
+- **CPU 侧** = 分两档收：DSH 自己吃到 `dshCpuPercent` 的八成、或整机到 `cpuWarnPercent` 时收窄到一半；真到 `dshCpuPercent` / `cpuCriticalPercent` 才收到 `minConcurrency`。
+
+所以 `3 条` + `上限 3` 的意思是「上限给了 3，而且内存和 CPU 都还允许 3」。
+看到 `1 条` 而说明行里写着「CPU 快吃满预算了，先收窄一半」，说明**不是上限在卡**——
+这时要判断是「真到线了」还是「只是渐紧」：前者调 `dshCpuPercent` / `cpuCriticalPercent`，
+后者通常等一会儿就好。同理写着「内存侧先到底」时该调 `headroomFloorMb` 或 `heavyCostMb`。
+
+> 面板的「谁先到底」用的是宿主给的 `concurrency.reason`（`budget` / `warn` / `cpu` /
+> `cpu-warm` / `headroom` / `over-budget` / `critical`），而不是拿 `byCpu <= byMemory`
+> 在客户端再猜一次 —— 那两个是**独立的估计**（内存侧可能远大于上限），比大小得出的
+> 「谁先到底」经常是错的。
+
+**填几**：本机 24 逻辑核、32 GB。`heavyCostMb: 512` 时，`maxConcurrency: 4` 意味着最坏情况
+同时压 2 GB 上下的增量；对 32 GB 机器不算激进，对 16 GB 机器就该降到 2。你的 profile 现在是 3。
+
+> **`maxConcurrency: 0` 是「不介入」，不是「不许跑」。** 写成 0 会让并发闸整个退出
+> （`effective` 变 `null`，面板显示「不限制」，说明行改写成「并发闸不介入，DSH 自己的上限说了算」），
+> 此时只剩等级闸与速率闸在工作。这和 `effective: 0`（此刻一条都不放）是**相反**的两件事，别混。
+
+#### 从 `observe` 开始，别一上来就 `enforce`
+
+`observe` 会让面板显示全部新读数，但**不启用新的拦截路径**。先开两天，看这两行：
+
+- `DSH 预算`：你自己平时用到几成？读到 5000/6144 就说明 6 GB 定得太紧，`enforce` 会天天拦你；
+- `重活并发`：说明行会写清「谁先到底」。三种可能，对策完全不同：
+  - 「此刻是 CPU 侧先到底」→ 调 `dshCpuPercent` 或 `cpuCriticalPercent`
+  - 「CPU 快吃满预算了，先收窄一半」→ 这是**渐紧**，通常等一会儿就恢复，不必改配置
+  - 「此刻是内存侧先到底」→ 调 `dshMemoryCapMb`、`headroomFloorMb` 或 `heavyCostMb`
+
+  **三者都不是「去动 `maxConcurrency`」** —— 它不是那一侧到底的成因，改它只会让治标的地方更糟。
+
+读数看着舒服了再改 `budgetMode: enforce`。反过来（先 enforce 再看读数）的代价是：你会在一堆
+本可以跑完的任务上收到 `RESOURCE_GUARD_DENIED`，然后怀疑护栏坏了。
+
+> **`observe` 不等于关掉护栏。** 它只关掉**新的**那两条路（预算闸、并发闸），
+> 0.3.x 的水位线照旧工作 —— 空闲掉到 `criticalFreeMemoryMb` 以下，重活照样被拦。
+> 这个语义是刻意的：升级到 `observe` 不该悄悄拿走用户原本就有的保护。
+> 想「只读数、完全不拦」用 `enabled: false`（仍然采样，面板照常显示）。
+>
+> **为什么预算和并发没有面板滑杆，只有预占有。** 预占调错了只是「多拦几条」，一步就能滑回来；
+> 预算调小了会让 DSH **立刻**越线、`effective` 变成 0，而这个状态会持续到你把它改回去 ——
+> 那时模型正在疯狂重试，面板也可能刷不出来。`maxConcurrency` 同理：它是「我允许它多激进」的
+> 一个立场声明，不是「今天手痒想试个数」的旋钮。两者都请改 `cordis.patch.yml`。
+
+#### 为什么「预占」效果不好，预算能好
+
+这是这次重做的**唯一理由**，值得写清楚。
+
+预占（`reserveMemoryMb`）是一条**水位线**：它说「空闲掉到这里以下就停重活」。
+问题在于它只在**已经快没内存**时才说话，而 DSH 把自己压死的过程从来不是这样的：
+
+1. **涨得快，采样慢。** 现场证据（session-8365eeab）：一次 `read_image` 让 prompt 涨
+   589,542 tokens，对应的内存抬升在同一秒内完成；而迟滞要「连续 3 次采样越线」，
+   5 秒一轮就是 10~15 秒 —— 增长早就结束了，护栏才刚确认「确实越线」。
+2. **它是整机口径，不是我们的口径。** `criticalFreeMemoryMb: 1800` 说的是「整机只剩
+   1.8 GB 才收手」。DSH 自己已经吃到 7.6 GB / 8 GB 时，整机可能还有 4 GB 空闲
+   （另 28 GB 被别人用着），水位线一句话都不说。
+3. **只会说「不许」，不会说「少几条」。** 真实事故形态是「8 条并行 pwsh 各吃 500 MB」，
+   预占对它的响应是「全部拒绝」，而正确响应是「只放 2 条」。前者让任务失败，
+   后者只是慢。
+
+0.4.0 补的正是这三条：**趋势**（在越线之前就发现）、**预算口径**（比的是我们自己）、
+**并发与速率**（把「同时来多少」变成可调的量）。
+
+#### 合成等级：内存 / CPU / 趋势取最差
+
+`combinedGrade = worst(memory, cpu, trend)`。为什么是取最差而不是加权：这三条各自
+都足以把机器搞死，任何一条越线都该算数。加权平均会得出「内存 99% + CPU 5% = 中等」
+这种结论，而内存 99% 那一条就足够让下一次分配失败。
+
+#### CPU 预算：能表达，但不是靠抢核
+
+`dshCpuPercent` 只参与**准入**（少发起重活、收窄并发），**不做** Job 级 CPU 节流。
+原因是实测出来的（`npm run probe:cpu`，i7 架构 24 逻辑核）：
+
+| 测的东西 | 结果 |
+|---|---|
+| `JOBOBJECT_CPU_RATE_CONTROL_INFORMATION` 的 `CpuRate` 口径 | **整机百分比**：1% 限额实测 0.30× 吞吐，而整机口径预期 0.24×、单核口径预期 0.01× |
+| 事后 `AssignProcessToJobObject`（300 ms 后才附加） | 生效（0.40×），不必在创建时施加 |
+| 子进程自建私有 Job 后，外层再套 CPU 限额 | **仍然生效**（0.28×）—— 嵌套 Job 的 CPU 限额会叠加 |
+| Job 类号 | **15** 才是 `JobObjectCpuRateControlInformation`；文档里数成 10 会直接 `SetInformationJobObject` 失败 |
+
+那为什么不默认开 CPU 硬限：`limitCores` 实测会把 CPU 密集工具拖慢 2~3 倍
+（见下文「below-normal 会让工具慢 2~3 倍」），CPU 硬限是同一类交易。
+**CPU 被打满是「慢」，内存被打满是「死」** —— 所以 CPU 侧只做准入，
+硬限留给 `rampartd` 作为可选增强，不默认开。
+
+`dshCpuPercent` 的作用曲线是**两级**的（0.4.0 修过一次断崖）：
+
+| DSH 自己占整机 | 等级 | 并发 | 你在面板上看到 |
+|---|---|---|---|
+| 10% | normal | 满额 | `4 条（上限 4）` |
+| 37%（= 预算 45% 的 82%） | warn | 收窄到一半 | `2 条`，备注「CPU 快吃满预算了，先收窄一半」 |
+| 45%（= 预算线） | critical | **0** | `0 条`，备注「CPU 侧先到底」 |
+
+> **早先这里只有一级**：`dshCpu >= 45` 才动作，44% 时并发还是满额 4，45% 一到直接归零。
+> 而 44% 那一点上再并发两条 CPU 密集 `pwsh` 就足以越过 45% —— 护栏在**最该收窄的时刻**
+> 什么都没做，然后一次性把闸门关死。现在多了「预算的 80% 起收窄一半」这一档，
+> 与 `cpuGradeOf` 同源，两处阈值不会互相矛盾。
+
+### 内存硬顶（`rampartd`，默认关）
+
+预算层是**软**的：它决定「放不放这条重活」。硬顶是**最后一道墙**：内核真的拒绝分配。
+两者都必须有，因为它们是不同量级的事：
+
+| | 越线后发生什么 | 能不能纠正 |
+|---|---|---|
+| 软预算（`budgetMode: enforce`） | 重活被拒 / 排队 / 降速，DSH 还在跑 | 能，模型可以改做轻活、收尾、汇报 |
+| 硬顶（Job Object） | Node 报 `FATAL ERROR: Committing semi space failed`，退出码 134 | **不能**，拿不到可捕获异常 |
+
+所以硬顶永远比软线高至少 `hardCapSoftBelowMb`（默认 512 MB），而且**默认不开**。
+
+```powershell
+node scripts\rampartd.mjs attach                          # 全部按 patch 的 hardCap* 生效
+node scripts\rampartd.mjs attach --memory 12000           # 整树提交内存上限 12 GB
+node scripts\rampartd.mjs attach --memory 12000 --cpu 60  # 再叠一个 CPU 硬限（整机 60%）
+node scripts\rampartd.mjs attach --verbose                # 先看「到底按什么值生效」再决定
+node scripts\rampartd.mjs status                          # 覆盖率、峰值、守夜进程还活着吗
+node scripts\rampartd.mjs release                         # 释放（关句柄即撤，不杀 DSH）
+```
+
+**默认值的三级回落：命令行 → patch → 推导值。**
+
+| 项 | 命令行 | patch 字段 | 都没写时 |
+|---|---|---|---|
+| 内存硬顶 | `--memory` | `hardCapMemoryMb` | 总内存 55%（下限 3072） |
+| CPU 硬限 | `--cpu` | `hardCapCpuPercent` | 不设 |
+| 重扫间隔 | `--refresh` | `hardCapRefreshMs` | 3000 ms |
+
+> **命令行写错不会变成「悄悄用错误的默认值」。** `--cpu abc` / `--refresh abc`
+> 这类非数字会被当作「没传」，按三级回落到 patch 或推导值，并在 `--verbose` 里写明。
+> 这条是补上去的：早先 `Number('abc')` 得到 `NaN`，`--refresh NaN` 让
+> `setInterval(fn, NaN)` 变成 **1 ms**（每秒千次全表枚举，守墙的进程自己成了负载源），
+> `--cpu NaN` 则让 `CpuRate=0` —— 内核按 1‰ 处理，表现是「DSH 突然极慢」而不是报错。
+
+> **`--cpu 0` 与「不传 `--cpu`」不是一回事。** 不传 = 不调用 `SetInformationJobObject`，
+> 完全不设 CPU 限；`0` 会被夹到 1%，那是**把 DSH 冻住**。所以 CPU 的下限是 1，
+> 「关闭」只能靠不传。`cpuRateBuffer` 里也留了同样的夹子。
+
+它必须是一个**独立进程**、而不是插件自己建 Job，理由只有一条但足够：
+
+> **Job 的限额跟着句柄走。** 句柄在，墙在；最后一个句柄关掉，墙立刻消失（实测见
+> `scripts/probe-job-release.mjs`）。插件跑在 DSH 里，一 HMR 重载句柄就没了 ——
+> 于是墙会在「你正在调参」的瞬间消失又出现，而面板还在显示「已保护」。
+
+三条实现上的硬规则（每条都是踩出来的）：
+
+- **不设 `KILL_ON_JOB_CLOSE`**：守夜进程崩了只该丢限额，不该顺手杀光整棵树。
+- **守夜进程自己绝不 join 这个 Job**：Windows 的 Job 嵌套按**父子层级**成立。
+  一旦它先进 Job，新 Job 就成了它原 Job 的子 Job，目标树（还在父 Job 里）就**再也塞不进来**，
+  `AssignProcessToJobObject` 返回 `ERROR_ACCESS_DENIED(5)` —— 与「没权限」同一个错误码，
+  极易误诊。它只持句柄，覆盖率靠目标树自己在 Job 内实现。
+- **`release` 必须自己等进程死透再删状态文件**：Windows 的 `process.kill()` 是
+  `TerminateProcess`，目标的信号处理器与 `exit` 钩子都不会执行。提前删文件的话，
+  宽限期里守夜进程的下一轮心跳又会把它写回来，留下一条「心跳还新鲜」的假绿。
+
+`status` 的输出与面板上那一行读的是同一份文件 `<profile>/rampart.hardcap.json`：
+心跳超过 `staleAfterMs` 没更新就判 `stale`，面板换成示警色并写明「守夜进程可能已退出」。
+覆盖率报的是**分数**（`covered/total`）而不是「已覆盖」—— 新进程还没轮到下一轮重扫时，
+一个笼统的「已覆盖」就是在撒谎。
+
+#### 一个必须说清的实测结论：事后 attach 对 Electron 只能盖住个位数
+
+> **`rampartd attach` 在真实的 DSH（Electron）上覆盖率只有 1/17 ≈ 6%，其余全是
+> `assign-failed(5)`。** 这不是 bug，是 Chromium 的沙箱结构决定的：
+> 每个 renderer / GPU / utility 子进程都被放进**自己的 Job**，而那些 Job 不允许再被
+> 套进别人的 Job。而 renderer 才是吃内存的那一群，主进程通常只有几百 MB。
+>
+> 取证：`npm run probe:attach-coverage`（会读当前状态文件，逐个报「在任意 Job 里吗」）。
+
+所以对**已经在跑的** DSH 事后附加，正确的预期是：
+
+| 场景 | 硬顶有效吗 |
+|---|---|
+| `attach` 到正在运行的 DSH | **只有根进程**。已在跑的 renderer 一个都进不来 |
+| 根进程加入之后，DSH 新 spawn 的子进程 | 会继承（但 Chromium 的子进程几乎都不是这个路径） |
+| 用启动壳在建 Job 之后**再** spawn DSH | **有效**，整棵树一出生就在墙里（`scripts/verify-launcher-job.mjs` 覆盖） |
+
+这也是面板把 `degraded`（覆盖率 < 80%）标红的原因：墙确实在，但它在墙外看着一大半
+内存。**一个只盖住 6% 的硬顶如果显示成绿色，比不显示更危险。**
+
+要真的限住整棵树，两条路：
+
+1. **启动壳**（推荐）：**先建 Job 再 spawn**，整棵树从第一个进程起就在墙里 ——
+   这条路实测有效（`scripts/verify-launcher-job.mjs` 覆盖，`npm run launch`）：
+
+   ```powershell
+   node scripts\launch.mjs --dry-run                 # 先看会施加多大的墙
+   node scripts\launch.mjs --cap 12000               # 以 12 GB 硬顶启动 DSH
+   node scripts\launch.mjs --cap-percent 55 --low-priority
+   ```
+
+   > **代价要说清**：DSH 必须**从启动壳启动**。已经在跑的那份实例不会被追加上限，
+   > 你需要先退出它再从启动壳进。这是「创建时施加」的固有限制，不是实现偷懒。
+
+2. **给 renderer 单独设限**：Chromium 有自己的内存策略（`--js-flags=--max-old-space-size`），
+   那是 DSH 那侧的事，本插件不接管。
 
 ### 预占额度（`reserveMemoryMb`）
 
@@ -413,7 +765,6 @@ node scripts\launch.mjs --cap 12000 --low-priority
 ---
 
 ## 能力边界（必须说清）
-
 1. **插件不能给宿主加内存硬顶。** Job Object 的限额一旦附加就**无法解除**（Windows 没有把进程移出 Job 的 API）。给 Electron 自己套上限 = 把它永久锁在那个上限里。所以硬顶只能在**创建时**由启动壳施加，这也是它必须是两层的原因。
 2. **插件不能抢占已经跑飞的工具。** `tools/pre-execute` 只能在调用**前**拒绝。已经在跑的 pwsh 命令只能靠 `freeze()`（`NtSuspendProcess`，可逆冻结）或用户取消。
 3. **硬顶撞上是「杀进程」而不是「返回错误」。** 实测：Job 整树上限撞上时 Node 表现是 `FATAL ERROR: Committing semi space failed ... JavaScript heap out of memory` + 退出码 134，**拿不到可捕获的异常**。所以软层阈值必须低于硬顶——撞上硬顶的一方没有纠正机会。
@@ -427,16 +778,23 @@ node scripts\launch.mjs --cap 12000 --low-priority
    想让 DSH 真的少占内存、或者让别人抢不走这块，得用启动壳的 Job 硬顶——
    那种「真实垫付」的实现（真提交并驻留 X MB，压力时再释放）会被系统换页、
    也会让 DSH 自己常年多吃一块，所以没有做，见上文「预占额度」。
+9. **`dshMemoryCapMb` 是准入上限，不是分配上限。** 它做到的是「余量不够就不再发起重活」，
+   做不到「内核拒绝分配」。撞上去的表现是**拒绝一条工具调用**（模型能读到原因并改策略），
+   不是进程死掉。要「内核真的拒绝」，仍只能靠启动壳的 Job 硬顶。
+10. **CPU 只做准入，不做节流。** `dshCpuPercent` / `cpuWarnPercent` 决定「还发不发新重活」，
+    不限制已经在跑的重活用多少核。理由见上文「CPU 预算」：CPU 被打满是慢，内存被打满是死。
+11. **趋势判定需要至少两个采样点。** 第一轮 `tick()` 拿不到差值（CPU 与趋势都是差值量），
+    所以刚启动的那几秒只有绝对值判定；面板会如实报 `cpu.known=false`。
 
 ---
 
 ## 实测证据
 
-### 单元 / 集成测试（137 条全绿）
+### 单元 / 集成测试（216 条全绿）
 
 ```powershell
 npm test
-# ℹ tests 137  ℹ pass 137  ℹ fail 0
+# ℹ tests 216  ℹ pass 216  ℹ fail 0
 ```
 
 覆盖：阈值分级、迟滞、重活判定、决策、配置校验、**预占线（拦截线取 max(critical, 预占) /
@@ -642,7 +1000,63 @@ npm run verify
 # RESULT: PASS — 优先级与亲和性装上后能完整恢复
 # RESULT: PASS — Job 整树内存硬顶真的会拒绝分配，且不污染父进程
 # RESULT: PASS — 启动壳的整树硬顶在真实 spawn 路径上生效，且不污染调用者
+# RESULT: PASS — 真机 CPU 采样、预算推导、并发记账、保命集合短路、越预算拒绝全部成立
+# RESULT: PASS — 硬顶可事后附加、覆盖整树、新后代自动纳入、释放即消失且不杀目标
 ```
+
+最后两条（`npm run verify:budget` / `verify:hardcap`）是 0.4.0 新增的真机验收。
+预算那条输出形如：
+
+```
+CPU: 整机 3.3% / DSH 0.1%（known=true, 等级 normal）
+预算: 用 31 / 21048 MB（系统留 11333，未设上限=true）
+并发: 生效 4（内存侧 4 / CPU 侧 4 / 上限 4），在飞 0
+趋势: -147 MB/min（用 2 个样本）
+```
+
+> **它当场抓到一个真 bug。** 第一版趋势判定逐点择优（有点用整树提交量、没点用可用物理），
+> 而第一轮采样本来就没有整树读数，于是两个不同量纲相减，算出 **289,971 MB/min**，
+> 等级直接 critical → 并发归零 → 所有重活被拒。一个量纲错误就能让护栏自己把 harness 关掉。
+> 现在改成「窗口内量纲必须统一」，并有一条专门的单测守着
+> （`trendOf：窗口里混着「有/没有整树读数」时不许混算两种量纲`）。
+> 教训：**单测全绿证明不了真机对** —— 跟着环境走的验收会随机通过，所以真机脚本必须单独存在。
+
+硬顶那条（`npm run verify:hardcap`）用一个**替身目标**跑，不拿正在用的 DSH 冒险：
+把 `node.exe` 硬链接成 `rampart-test-host.exe`（映像名唯一，`pickTreeRoot` 不会误命中别的 node），
+起一棵父子孙三代进程树当靶子，然后走完整条链路：
+
+```
+替身目标：映像 rampart-test-host.exe，根 19208，孙 21464
+  覆盖率 3/3，上限 4096 MB，峰值 49 MB
+  替身树里新起的 35104 在一轮重扫内被纳入
+  release 输出：已结束守夜进程 29916，硬顶随之释放
+  目标树在释放后仍存活
+RESULT: PASS — 硬顶可事后附加、覆盖整树、新后代自动纳入、释放即消失且不杀目标
+```
+
+> **它当场抓到三个真 bug。** 第一版把 `joinJob` 的失败当成功（`!== 'failed'`，而失败串是
+> `assign-failed(5)`），面板会显示 100% 覆盖而实际是 0；第二版让守夜进程先 join 自己，
+> 于是目标树再也进不来（Job 嵌套按父子层级，不按顺序）；第三版 `setInterval` 加了 `unref()`，
+> 顶层 await 被 Node 判为「没有活要干」，守夜进程**启动即退出**，硬顶瞬间消失而状态文件还在 ——
+> 一个「面板显示生效、实际没有墙」的假绿。三条都写进了代码注释。
+
+### Job CPU 限额探针
+
+```powershell
+npm run probe:cpu
+# 逻辑核: 24
+# 基线（无 Job CPU 限额）: 3644737754 轮 / 2109ms
+# 限额 1%（CpuRate=100，读回 {"flags":5,"rate":100}）: 1098205087 轮，附加=true，0.301×
+# 限额 10%（CpuRate=1000）: 3608619560 轮，附加=true，0.990×
+# P2 判定: 整机百分比（实测 0.301×；整机口径预期 ≈0.24×，单核口径预期 ≈0.01×）
+# P1 事后附加（300ms 后才 assign）: 1442427875 轮，附加=true，0.396×
+# P3 子进程自建私有 Job（成功=true）+ 外层 1% 限额: 1004029796 轮，附加=true，0.275×
+```
+
+⚠️ **10% 那行是 0.99×，不是 bug**：这台机器上「整机 10%」= 2.4 核，
+单线程忙循环本来只用 1 核，限额根本碰不到它。要看限额是否生效必须用**低于单核份额**
+的档位（1% = 0.24 核）。这正是「按比例读数字容易自欺」的例子，写在这里免得下次有人
+把 0.99× 当成「CPU 限额无效」再查一遍。
 
 ### 真 DSH profile 端到端
 
@@ -704,6 +1118,13 @@ npm run verify:pill
 | 客户端 `fetch` 报 `Failed to fetch` | 宿主路由明明在，浏览器就是打不通 | 桌面 shell 的页面是 `dsh-app://app/`。用宿主真实地址（`streamBaseUrl`）就是跨源，而插件路由不发 CORS 头。必须用**页面同源的相对路径** |
 | 路由返回 400 而不是 404/403 | 看起来像路径写错 | 在 `trustOf` 里直接写 `ctx.connection` —— cordis 里**访问未声明服务的属性本身会抛**，被 webserver 统一转成 400。要用 `ctx.get('connection')` 并包在 try 里 |
 | 改了插件的 `lib/*.js` 却像没生效 | HMR 没反应 | HMR 只监视 profile 的 `cordis.patch.yml` / `package.json`。改插件代码后要 touch 一下 patch 才会重新 `import` |
+| 插件「装好了」但一行都没跑 | `/rampart/api/stats` 404、`resource_guard` 工具不存在、patch 里那段 config 被静默忽略 | `dependencies` 只让包能被 import；**真正决定它进不进组合的是 `dsh.profile.bundles`**。少那一项时没有任何报错，只在 Config 目录里少一行 —— 所以装完必须验 `/stats` |
+| Job CPU 限速「设置失败」 | `SetInformationJobObject` 返回 0，错误码 `ERROR_BAD_LENGTH(24)` | 信息类写成了 **10**（那是 `JobObjectJobSetInformation`）；CPU 限速是 **15**。这个错误码看起来像「结构体长度错」，其实是类号错 —— 当时把长度从 1 扫到 48 才发现 |
+| `CpuRate` 设 20 结果整棵树慢到像死机 | 服务直接不可用 | 单位是**百分之一的百分比**：20% 要写 **2000**。写 20 等于 0.2% |
+| 守夜进程启动即退出 | 日志只有 `Detected unsettled top-level await`，硬顶消失但状态文件还说生效 | `setInterval` 加了 `unref()`，加上顶层 `await new Promise(() => {})`，Node 判定「没有活要干」。撑住事件循环的正是那个定时器 |
+| 守夜进程 100% 覆盖却一个都没进 Job | 面板显示绿色，实际没有墙 | `joinJob` 的失败串是 `assign-failed(5)`，而判定写的是 `!== 'failed'` —— 每个失败都算成功。终值必须**正向枚举**（`joined` / `already`） |
+| 先让守夜进程 join 自己，目标树就再也进不来 | `assign-failed(5)`，看着像没权限 | Windows 的 Job 嵌套按**父子层级**成立：守夜进程一进 Job，新 Job 就成了它原 Job 的子 Job，另一端（还在父 Job 里的目标）就跨层了。顺序无关，**自加入本身就是错的** |
+| `rampartd release` 之后状态文件还在 | 面板继续显示「硬顶生效中」 | Windows 的 `process.kill()` 是 `TerminateProcess`，目标的信号处理器与 `exit` 钩子都不跑。`release` 必须自己等进程死透，再删文件 |
 | 面板半透明、读数看不清 | 数字后面透出对话正文 | `--dsw-specific-menu` 本身是半透明的（浅色 `#f8f9fa94` / 深色 `#43454a73`）。只写 `background` 不够，必须同时给 `backdrop-filter: var(--dsw-menu-backdrop-filter)` —— DSH 自己那三块面板都这么写 |
 | 读数值想着「排在上下文环右边」，改 `order` 没用 | 还是在最左边 | 上下文环**不经过 slot**，是 `InputBar` 在 dock 末尾硬编码渲染的。slot 的 `order` 只在 slot 内部排序；要越过它得给自己加 CSS `order`（slot 外壳是 `display:contents`，我们的根节点就是 dock 的 flex item） |
 | DSH 的占比在图上「消失」 | 明明在用，条里看不见蓝 | 百分比被夹成整数：0.4% → 0 → 被 `filter(share > 0)` 丢掉。占比要保留一位小数 |
@@ -719,6 +1140,11 @@ npm run verify:pill
 | 面板说明写「上限 = 空闲 − critical」，实际能填更多 | 以为超过文案的数就是越界 | 那是 0.3.1 之前错误公式的残留文案。`reserveCeilingMb()` 的上限就是**当前空闲**（再受 8192 MB 天花板）。文案已改，并有单测断言它不再提 critical 减法 |
 | **面板向下弹出，盖住输入框和读数条**（0.3.2 走了一次弯路） | 想点开看读数，结果整块挡住输入框 | 修「负坐标」时顺手加了个「下方更宽敞就向下展开」的分支 —— 方向判断错了。同一条 dock 上的 DSH 上下文面板永远向上，遮挡不是位置语义。改成**只锚 `bottom` 向上**，空间不够只压 `max-height` 并在面板内部滚动；单测直接断言「任何输入都不出现 `top`」 |
 | **面板被侧边栏整块盖住**（0.3.3 修） | 点开面板，右半边被侧边栏压住 | `z-index:1101` 没生效不是数值不够，是**层叠上下文**：面板留在 `composerSeat`（`z-index:9` + `will-change:transform`）和 better-sidebar 宿主（`z-index:25`）的子树里，1101 只是那个 9 内部的排序。DSH 上下文面板不中招是因为它 `createPortal` 到 `document.body`。改成 portal 出去，`position:fixed` + `z-index:1101` 才按视口算 |
+| **关掉强制后读数永远停在启动那一刻**（0.4.0 修） | `enabled: false` 时面板还显示数字，但那些数字是几小时前的 | 两处一起不采样：`gate()` 在关闭时立刻返回 allow、不再 `tick()`，而后台定时器当年也是 `if (config.enabled && …)` 才装。看起来在工作的假读数比空白更糟。现在定时器只看 `sampleIntervalMs`，采样照跑、只是不拦 |
+| **`enabled: false` 时 `resource_guard` 直接报错**（0.4.0 修） | `tool "resource_guard" returned invalid output: value is not lossless JSON` | `reserveCeiling()` 无参时以 `Infinity` 当「没有天花板」，而能力层不可用时快照里没有 `totalMb`，上限真的返回了 `Infinity`。`JSON.stringify(Infinity)` → `null`，DSH 的工具输出校验对「序列化一次就变样」的值是**整条拒绝**。现在对外边界一律过 `normalizeCeiling()` |
+| **`--cpu 0` 让 DSH 慢到像死机**（0.4.0 修） | 不报错，只是卡 | `cpuRateBuffer` 的下限写成了 `Math.max(1, …)`，那是在 `CpuRate` 的单位里夹 —— 1 等于 **0.01%**，不是 1%。整个 API 的单位都是「百分之一的百分比」，夹子必须同单位（下限 `100`）。`NaN` 同理：`writeUInt32LE(NaN)` 写 0，内核按 0.01% 处理 |
+| **`rampartd attach --refresh abc` 把守夜进程变成负载源**（0.4.0 修） | 一个参数打错，机器反而更卡 | `Number('abc')` 是 `NaN`，`setInterval(fn, NaN)` 被 Node 当成 **1 ms** —— 每秒上千次全表枚举。现在所有数值参数过 `positiveInt()`：非数字一律当「没传」，按「命令行 → patch → 推导值」三级回落 |
+| **硬顶显示绿色但只盖住 6%**（0.4.0 修） | 以为整棵树都在墙里 | Electron 的每个 renderer/GPU/utility 都在**自己的**沙箱 Job 里，那些 Job 不允许再被套进来，事后 `attach` 只能拿到根进程（实测 1/17）。新增 `coverage` / `degraded` 读数，覆盖率 < 80% 时面板标红并写明「墙外的进程不受限」 |
 
 ---
 
@@ -731,6 +1157,9 @@ lib/win32.js       Win32 能力层：内存读数、优先级、亲和性、冻�
 lib/config.js      StandardSchemaV1 配置校验
 lib/index.js       插件入口：pre-execute 门禁 + resource_guard 工具 + 读数路由
 lib/tree-stats.js  整树读数：Toolhelp 枚举、按提交量求和、CPU 按 GetSystemTimes 差值算
+lib/budget.js      预算层的纯函数：预算推导、并发额度、速率、趋势、令牌桶（无副作用，可单测）
+lib/hardcap.js     硬顶层：Job 缓冲区布局、CPU 速率换算（类 15）、状态文件归一化与过期判定、覆盖率判定
+lib/profile-config.js 只给 rampartd 用的小解析器：从 profile 的 cordis.patch.yml 读 hardCap* 三个默认值（只认扁平标量，不引 YAML 库）
 lib/host-api.js    /rampart/api 的 HTTP 处理器（stats / gc / reserve / 404 / 405 / 501）
 lib/reserve-store.js 预占用户层：读/写/删 `<profile>/rampart.reserve.json`（原子替换，坏文件回落）
 lib/gc.js          本进程 V8 堆的强制回收（不需要 --expose-gc 启动参数）
@@ -740,13 +1169,19 @@ scripts/build-client.mjs 只改 import/export 的构建脚本，转完会跑一�
 scripts/make-icon.py 生成 assets/icon-{1024,180}.png（深蓝底 + 白色城垛）
 scripts/launch.mjs 启动壳 CLI
 scripts/launcher.mjs 启动壳实现（Job 整树硬顶）
-scripts/verify-*.mjs 真机验收（可逆性 / Job 内核语义 / 启动壳 / 真 profile / 读数条 / 降级）
+scripts/verify-*.mjs 真机验收（可逆性 / Job 内核语义 / 启动壳 / 真 profile / 读数条 / 降级 / 0.4.0 预算层）
+scripts/probe-job-cpu.mjs Job CPU 限额三项实测（口径 / 事后附加 / 嵌套 Job）
+scripts/probe-coverage.mjs 硬顶覆盖面实测（继承 / breakaway / 嵌套 Job 共享预算）
+scripts/probe-job-nesting.mjs Job 嵌套按父子层级而非加入顺序（自加入必然失败）
+scripts/probe-attach-cost.mjs 每 3 秒全表重扫的真实开销（330 进程 6.5 ms）
+scripts/probe-attach-coverage.mjs 事后附加在真实 Electron 上的覆盖率（实测 1/17，Chromium 沙箱 Job 挡着）
+scripts/rampartd.mjs 守夜进程：把内存/CPU 硬顶附加到运行中的整树，随时可撤
 scripts/bench.mjs  热路径性能基准（gate / tick / 整树采样 / 纯函数决策）
 scripts/soak.mjs   可靠性浸泡（泄漏、并发门禁、迟滞抖动、dispose 幂等）
 scripts/preview-panel.mjs 用无头 Chrome 把面板截成图（验观感，不跑 DSH）
 scripts/*-probe.js 只在 .verify profile 里挂载的探针
 scripts/probe-*.cjs 一次性诊断探针（错误码、偏移量），留着是因为它们是那些教训的证据
-test/              137 条（pressure 30 / tree-stats 16 / guardian 29 / config 12 / host-api 17 / reserve-store 10 / integration 5 / client 契约 18）
+test/              216 条（budget 28 / pressure 32 / tree-stats 16 / guardian 38 / config 15 / host-api 18 / reserve-store 10 / hardcap 17 / profile-config 6 / integration 5 / disabled-sampling 1 / client 契约 30）
 ```
 
 发布相关的信息（命名取舍、npm/GitHub/市场三处各要什么、格式 1 索引示例）见

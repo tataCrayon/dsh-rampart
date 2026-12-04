@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Rampart",
-    "description": "A memory-pressure guard for DeepSeek Harness: samples free physical and commit memory, grades pressure normal / warn / critical, refuses heavy tools (shell, workflow, subagent) at the line, and drops the host to below-normal priority only while pressure lasts. Shows beside the composer how much of the machine DSH itself is using, including whole-machine CPU."
+    "description": "Fixes: DSH fanning out heavy tools until the machine and the session both die. Its concurrency is a fixed number (10 tools / 8 subagents by default) with no idea how much memory or CPU is actually left, so it fans out fastest when the machine is tightest — ending in swap thrash, an unresponsive window, and a lost session. Say \"DSH may use at most 8 GB / 60% CPU\" and this guard narrows concurrency, throttles the rate, and refuses the next batch of heavy calls while headroom is short. Lifeline tools (read / write / reporting) are always let through, so under pressure the model can still wrap up instead of being silenced by its own guard. A readout beside the composer shows who really ate the machine — including how much DSH itself is using."
   }
 }

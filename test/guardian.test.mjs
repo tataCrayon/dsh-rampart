@@ -7,6 +7,9 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
 import { ResourceGuardian, lowestBitsMask } from '../lib/guardian.js'
 import { GradeTracker } from '../lib/pressure.js'
@@ -218,13 +221,13 @@ test('gate：critical 等级仍放行轻工具', async () => {
   assert.equal(decision.action, 'allow')
 })
 
-test('gate：enabled=false 时完全不拦', async () => {
+test('gate：enabled=false 时完全不拦，且不采样', async () => {
   const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 100, availCommitMb: 100, loadPercent: 99 } })
   const guardian = new ResourceGuardian({ config: config({ enabled: false }), env: {} })
   guardian.win32 = win32
   const decision = await guardian.gate('pwsh')
   assert.equal(decision.action, 'allow')
-  assert.equal(guardian.state().samples, 0, '关掉后连采样都不做')
+  assert.equal(guardian.state().samples, 0, 'gate 在关闭时立刻返回，不该顺带采样')
 })
 
 test('gate：warn 等级按 warnDelayMs 等待后放行', async () => {
@@ -447,4 +450,209 @@ test('start 与 dispose 竞争：init 还没回来就被卸载，不得留下限
     [],
     '一次副作用调用都不该留下',
   )
+})
+
+// ---------------------------------------------------------------------------
+// 0.4.0 预算层：保命集合、并发闸、记账、自检、逃逸文件
+// ---------------------------------------------------------------------------
+
+/**
+ * 造一份启用 enforce 预算的配置。
+ * @param {object} [overrides] 覆盖项。
+ * @returns {object} 配置。
+ */
+function budgetConfig(overrides = {}) {
+  return config({
+    budgetMode: 'enforce',
+    priority: 'unchanged',
+    limitCores: 0,
+    warnRatePerSec: 0,
+    ...overrides,
+  })
+}
+
+test('observe：不启用预算闸与并发闸，但 0.3.x 的水位线照旧生效', async () => {
+  // 这条守的是「observe 到底是什么」这个最容易说错的语义。
+  // 它不是「什么都不拦」（那是 enabled=false），而是「不算预算、不加并发闸」——
+  // 升级到 observe 不该悄悄拿走用户原本就有的保护，那是行为倒退。
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 8192, availCommitMb: 8192, loadPercent: 25 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ budgetMode: 'observe', maxConcurrency: 1, minConcurrency: 1 }),
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+
+  // 余量充裕时连开两条重活：enforce 下第二条会被并发闸拦，observe 下必须放行。
+  assert.equal((await guardian.gate('pwsh')).action, 'allow')
+  const second = await guardian.gate('pwsh')
+  assert.equal(second.action, 'allow', 'observe 不加并发闸，第二条重活不该被拦')
+  // 在飞仍然照记 —— 但那是**展示用**的（面板要能说「现在有几条重活在跑」），
+  // 不参与判定。所以这里断言 2 而不是 0：把记账和判决混在一起是另一个坑。
+  assert.equal(guardian.inFlight, 2, 'observe 仍记账（面板要显示在飞），但这些数不参与拦截')
+
+  // 但水位线仍然在：把可用物理调到 critical 线以下，重活必须被拦。
+  win32.state.memory = { totalMb: 32768, availPhysMb: 300, availCommitMb: 8192, loadPercent: 99 }
+  const denied = await guardian.gate('pwsh')
+  assert.equal(denied.action, 'deny', 'observe 只关掉新路径，0.3.x 的 critical 拦截必须还在')
+  assert.match(denied.reason, /资源护栏/)
+})
+
+test('enabled=false：不拦任何东西，但读数照算（面板还能看出压力）', async () => {
+  // 与 observe 的区别要能用一句话说清：
+  //   observe     = 新路径关掉，老路径还在（升级后的默认过渡档）
+  //   enabled:false = 全部关掉，但采样还在（只是没人拿它做决策）
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 300, availCommitMb: 8192, loadPercent: 99 } })
+  const guardian = new ResourceGuardian({ config: budgetConfig({ enabled: false }), env: {} })
+  guardian.win32 = win32
+  await guardian.start()
+
+  assert.equal((await guardian.gate('pwsh')).action, 'allow', '关掉之后什么都不该拦')
+  const state = guardian.state()
+  assert.equal(state.snapshot.totalMb, 32768, '采样要继续跑，否则面板会显示成「读不到」')
+  assert.equal(state.samples > 0, true)
+})
+
+test('保命集合：critical 且预算耗尽时 read/write/send_message 仍然零延迟放行', async () => {
+  // 这一条是本插件最重要的不变式。0.3.0 真把 `git status` 拦下过 ——
+  // 护栏锁死 harness 比崩溃更严重，因为连「汇报自己被锁住了」都做不到。
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 300, availCommitMb: 8192, loadPercent: 99 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ dshMemoryCapMb: 1024, warnDelayMs: 5000 }),
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+
+  for (const tool of ['read', 'grep', 'glob', 'write', 'edit', 'todo_write', 'list_agents',
+    'send_message', 'ask_user_question', 'interrupt_agent', 'resource_guard']) {
+    const decision = await guardian.gate(tool)
+    assert.equal(decision.action, 'allow', `${tool} 属于保命集合，任何压力下都必须放行`)
+  }
+  assert.equal(guardian.delayedCalls, 0, '保命集合也不许被降速')
+})
+
+test('并发闸：被拦是因为在飞已满，且排队超时后按「拒绝」返回并写明等了多久', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 8192, availCommitMb: 8192, loadPercent: 25 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ maxConcurrency: 1, minConcurrency: 1, queueTimeoutMs: 80 }),
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+
+  assert.equal((await guardian.gate('pwsh')).action, 'allow', '第一个名额应放行')
+  assert.equal(guardian.inFlight, 1)
+
+  const second = await guardian.gate('pwsh')
+  assert.equal(second.action, 'deny', '名额已满且排队超时，必须拒绝')
+  assert.equal(second.queued, true, '要标记这是「排队等不到」而不是「等级不够」')
+  assert.ok(second.waitedMs >= 60, `要报出实际等了多久，实际 ${second.waitedMs}`)
+  assert.match(second.reason, /排队/)
+  assert.match(second.reason, /在飞 1/)
+
+  guardian.releaseSlot()
+  assert.equal((await guardian.gate('pwsh')).action, 'allow', '名额放出来后应立刻可用')
+})
+
+test('并发记账：releaseSlot 无条件减，且减到 0 就不再往下走（不会变成负数）', () => {
+  const guardian = new ResourceGuardian({ config: budgetConfig(), env: {} })
+  guardian.inFlight = 1
+  assert.equal(guardian.releaseSlot(), 0)
+  assert.equal(guardian.releaseSlot(), 0, '多减一次也不能变成 -1，否则并发闸会把「负在飞」当成有余额')
+})
+
+test('同因去重：一次扇出的 10 条拒绝只算一次事故（面板不该显示 10 次）', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 300, availCommitMb: 8192, loadPercent: 99 } })
+  const guardian = new ResourceGuardian({ config: budgetConfig({ dshMemoryCapMb: 1024 }), env: {} })
+  guardian.win32 = win32
+  await guardian.start()
+
+  for (let i = 0; i < 10; i += 1) await guardian.gate('pwsh')
+  assert.equal(guardian.deniedCalls, 1, '同一个冷却窗口内的连续拒绝只计一次')
+
+  // 冷却过去后再拒一次，才该是第二次事故。
+  guardian.lastDenyAt = Date.now() - 60_000
+  await guardian.gate('pwsh')
+  assert.equal(guardian.deniedCalls, 2)
+})
+
+test('逃逸文件：存在即只观测（任意重活放行），删掉立刻恢复强制', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rg-safe-'))
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 300, availCommitMb: 8192, loadPercent: 99 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ dshMemoryCapMb: 1024, escapeFile: 'rampart.safe' }),
+    log: () => {},
+    env: { DSH_PROFILE_DIR: dir },
+  })
+  guardian.win32 = win32
+  await guardian.start()
+
+  assert.equal((await guardian.gate('pwsh')).action, 'deny', '没有逃逸文件时按预算拦')
+
+  writeFileSync(join(dir, 'rampart.safe'), '', 'utf8')
+  assert.equal((await guardian.gate('pwsh')).action, 'allow', '逃逸文件存在时必须放手')
+  assert.equal(guardian.state().escapes.safeMode, true, '读数里要如实报安全模式')
+
+  rmSync(join(dir, 'rampart.safe'), { force: true })
+  assert.equal((await guardian.gate('pwsh')).action, 'deny', '删掉逃逸文件立刻恢复强制')
+})
+
+test('矛盾自检：等级说 critical 但读数宽松时降级为只延迟不拒绝', async () => {
+  // 阈值写错（提交量门槛配成 9.5 GB，而本机提交量常年 8 GB）的现场：
+  // 内存明明宽松，等级却恒为 critical。没有自检的话，护栏会永久拦下所有重活，
+  // 用户只能重启 —— 这正是「护栏自己把 harness 锁死」的那类故障。
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 8192, availCommitMb: 8192, loadPercent: 25 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({
+      warnCommitMb: 9500,
+      criticalCommitMb: 9000,
+      escalateSamples: 1,
+      recoverSamples: 1,
+      queueTimeoutMs: 0,
+    }),
+    log: () => {},
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+  assert.equal(guardian.combinedGrade, 'critical', '前提：瞬时等级确实是 critical')
+
+  for (let i = 0; i < 6; i += 1) {
+    await guardian.gate('read')
+    guardian.tick()
+  }
+  assert.equal(guardian.state().escapes.selfCheckOpen, true, '连续三次矛盾后必须开自检')
+  assert.equal(guardian.effectiveGrade(), 'warn', '自检打开后 critical 降为 warn（只延迟）')
+
+  const decision = await guardian.gate('pwsh')
+  assert.equal(decision.action, 'allow', '自检打开后不再直接拒绝（warn 且 denyHeavyOnWarn=false 时只延迟）')
+})
+
+test('矛盾自检：压力真的上来就关掉自检，恢复强制（不能永久废掉护栏）', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 8192, availCommitMb: 8192, loadPercent: 25 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({
+      warnCommitMb: 9500,
+      criticalCommitMb: 9000,
+      escalateSamples: 1,
+      recoverSamples: 1,
+      queueTimeoutMs: 0,
+    }),
+    log: () => {},
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+  for (let i = 0; i < 6; i += 1) {
+    await guardian.gate('read')
+    guardian.tick()
+  }
+  assert.equal(guardian.state().escapes.selfCheckOpen, true)
+
+  // 内存真的掉到 warn 线以下：宽松证据消失，自检必须关闭。
+  win32.state.memory = { totalMb: 32768, availPhysMb: 1200, availCommitMb: 8192, loadPercent: 96 }
+  guardian.tick()
+  guardian.tick()
+  assert.equal(guardian.state().escapes.selfCheckOpen, false, '真紧张时必须恢复强制')
 })

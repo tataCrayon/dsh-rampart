@@ -52,7 +52,11 @@ async function invoke(ctx, name, args) {
       name,
       isError: result.isError === true,
       errorCode: result.error?.info?.code ?? null,
-      text: text.slice(0, 600),
+      // 不截断：`verify-profile.mjs` 要 `JSON.parse` 这段文本，截断就是把它变成
+      // 一句 `Unterminated string in JSON at position 600`。这个上限原本只是「别把
+      // 整个读数搬进记录」，但读数随版本在长（0.4.0 加了 budget/concurrency/hardcap
+      // 三组），任何固定值迟早都不够 —— 上限换成「够用」，而不是「看起来小」。
+      text: text.slice(0, 64_000),
     }
   } catch (cause) {
     return { name, threw: `${cause.name}: ${cause.message}` }
