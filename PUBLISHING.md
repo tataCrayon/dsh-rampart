@@ -85,7 +85,23 @@ git push -u origin master
 
 ## 3. 发到 npm
 
-**当前状态：`dsh-rampart` 名字可用（`registry.npmjs.org` 返回 404），但本机没登录**（`npm whoami` → `ENEEDAUTH`）。
+**当前状态（2026-12-04 实测，和 10-31 的记录不一样了）：**
+
+| 端点 | 结果 | 说明 |
+|---|---|---|
+| `npm ping` | **PONG 781ms** | registry 是通的 |
+| `PUT https://registry.npmjs.org/dsh-rampart`（假 token） | **404** | 请求真的到达了服务端 —— 网络没问题，只差真 token |
+| `www.npmjs.com/` | **403 `Cf-Mitigated: challenge`** | 只有「在浏览器里点授权 / 造 token」这一步被挡 |
+| `npm whoami` | `ENEEDAUTH` | 本机没登录 |
+
+**结论：不是「网络一直不通」，是缺一个 token。** 而且造 token 那一步恰好只能走
+被 Cloudflare 挡住的 `www.npmjs.com`。所以可选的路只有三条，按推荐度排：
+
+1. **在另一台能开 npm 网站的机器（或手机）上造 token，再发到现在这条 CI 里** —— 见 §8
+2. **在本机用一次性 token 发** —— `$env:NPM_TOKEN='npm_…'; node scripts/publish-with-token.mjs`
+3. **GitHub Release 的 tarball** —— 已经做好了，v0.4.0 可匿名下载，`dsh plugin add <url>` 直接装
+
+第 3 条是**现在就能用**的那条，前两条都需要你先完成「造 token」这个动作。
 
 ```powershell
 cd D:\Projects\MyProjects\dsh-resource-guard
@@ -389,6 +405,20 @@ npm error code E403
 gh secret set NPM_TOKEN --repo tataCrayon/dsh-rampart
 ```
 
+> **2026-12-04 补：`NPM_USER` / `NPM_PASS` 这条路已经确认走不通。**
+> 仓库里现在只有这两个 secret，没有 `NPM_TOKEN`。CI 日志里是：
+>
+> ```
+> 凭据长度：user=9 pass=11
+> ##[error]登录失败，error=username or password was invalid
+> ```
+>
+> `user=9` 与 `tataCrayon`（10 个字符）对不上，`pass=11` 也不像真密码。
+> 而且 `username or password was invalid` 这个报错**会把两种原因混成一句**：
+> 密码错了，或者账号开了 2FA（CI 里没有第二个因子）。
+> 无论哪种，legacy 登录在 CI 里都不可靠 —— 所以 `publish.yml` 已改成
+> **优先用 `NPM_TOKEN`**，只在前两条都不成立时才会退到密码登录。
+
 ### 发布步骤
 
 ```powershell
@@ -401,6 +431,9 @@ gh run list --workflow=publish.yml --repo tataCrayon/dsh-rampart --limit 3
 # 3) 真发
 gh workflow run publish.yml --repo tataCrayon/dsh-rampart -f dry_run=false
 ```
+
+> 不走 `gh` 也可以（`gh` 没装）：`git tag v0.4.0 && git push origin v0.4.0` 同样触发真发布，
+> 前提是 tag 与 `package.json` 的 version 一致 —— Preflight 会挡。
 
 ### 为什么带 `--provenance`
 

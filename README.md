@@ -790,11 +790,11 @@ node scripts\rampartd.mjs release                         # 释放（关句柄�
 
 ## 实测证据
 
-### 单元 / 集成测试（216 条全绿）
+### 单元 / 集成测试（228 条全绿）
 
 ```powershell
 npm test
-# ℹ tests 216  ℹ pass 216  ℹ fail 0
+# ℹ tests 228  ℹ pass 228  ℹ fail 0
 ```
 
 覆盖：阈值分级、迟滞、重活判定、决策、配置校验、**预占线（拦截线取 max(critical, 预占) /
@@ -1160,6 +1160,7 @@ lib/tree-stats.js  整树读数：Toolhelp 枚举、按提交量求和、CPU 按
 lib/budget.js      预算层的纯函数：预算推导、并发额度、速率、趋势、令牌桶（无副作用，可单测）
 lib/hardcap.js     硬顶层：Job 缓冲区布局、CPU 速率换算（类 15）、状态文件归一化与过期判定、覆盖率判定
 lib/profile-config.js 只给 rampartd 用的小解析器：从 profile 的 cordis.patch.yml 读 hardCap* 三个默认值（只认扁平标量，不引 YAML 库）
+lib/workflow-scripts.js workflow 里 run: 脚本的结构检查（只在开发期用，不随包发布）
 lib/host-api.js    /rampart/api 的 HTTP 处理器（stats / gc / reserve / 404 / 405 / 501）
 lib/reserve-store.js 预占用户层：读/写/删 `<profile>/rampart.reserve.json`（原子替换，坏文件回落）
 lib/gc.js          本进程 V8 堆的强制回收（不需要 --expose-gc 启动参数）
@@ -1176,12 +1177,13 @@ scripts/probe-job-nesting.mjs Job 嵌套按父子层级而非加入顺序（自�
 scripts/probe-attach-cost.mjs 每 3 秒全表重扫的真实开销（330 进程 6.5 ms）
 scripts/probe-attach-coverage.mjs 事后附加在真实 Electron 上的覆盖率（实测 1/17，Chromium 沙箱 Job 挡着）
 scripts/rampartd.mjs 守夜进程：把内存/CPU 硬顶附加到运行中的整树，随时可撤
+scripts/check-workflow-scripts.mjs 校验 .github/workflows 里 run: 脚本的引号与块关键字配对（本机没装 bash，用结构检查兜住编辑失误）
 scripts/bench.mjs  热路径性能基准（gate / tick / 整树采样 / 纯函数决策）
 scripts/soak.mjs   可靠性浸泡（泄漏、并发门禁、迟滞抖动、dispose 幂等）
 scripts/preview-panel.mjs 用无头 Chrome 把面板截成图（验观感，不跑 DSH）
 scripts/*-probe.js 只在 .verify profile 里挂载的探针
 scripts/probe-*.cjs 一次性诊断探针（错误码、偏移量），留着是因为它们是那些教训的证据
-test/              216 条（budget 28 / pressure 32 / tree-stats 16 / guardian 38 / config 15 / host-api 18 / reserve-store 10 / hardcap 17 / profile-config 6 / integration 5 / disabled-sampling 1 / client 契约 30）
+test/              228 条（budget 28 / pressure 32 / tree-stats 16 / guardian 38 / config 15 / host-api 18 / reserve-store 10 / hardcap 17 / profile-config 6 / integration 5 / disabled-sampling 1 / workflow-scripts 12 / client 契约 30）
 ```
 
 发布相关的信息（命名取舍、npm/GitHub/市场三处各要什么、格式 1 索引示例）见
