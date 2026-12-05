@@ -85,120 +85,104 @@ git push -u origin master
 
 ## 3. 发到 npm
 
-**当前状态（2026-12-04 实测，和 10-31 的记录不一样了）：**
+**当前状态（2026-12-05 实测，三次探测的结论都不一样，按时间往下读）：**
 
 | 端点 | 结果 | 说明 |
 |---|---|---|
-| `npm ping` | **PONG 781ms** | registry 是通的 |
-| `PUT https://registry.npmjs.org/dsh-rampart`（假 token） | **404** | 请求真的到达了服务端 —— 网络没问题，只差真 token |
-| `www.npmjs.com/` | **403 `Cf-Mitigated: challenge`** | 只有「在浏览器里点授权 / 造 token」这一步被挡 |
-| `npm whoami` | `ENEEDAUTH` | 本机没登录 |
+| `npm ping` | **PONG** | registry 是通的 |
+| `npm whoami`（带真 token） | **tatacrayon** | token 有效，身份正确 |
+| `GET /dsh-rampart` | **404** | 包名可用 |
+| `GET /-/npm/v1/user` | **403** | **读不到账号信息 → 这是 Granular token** |
+| `PUT /dsh-rampart`（带真 token） | **403** | 见下 |
 
-**结论：不是「网络一直不通」，是缺一个 token。** 而且造 token 那一步恰好只能走
-被 Cloudflare 挡住的 `www.npmjs.com`。所以可选的路只有三条，按推荐度排：
+服务端原话：
 
-1. **在另一台能开 npm 网站的机器（或手机）上造 token，再发到现在这条 CI 里** —— 见 §8
-2. **在本机用一次性 token 发** —— `$env:NPM_TOKEN='npm_…'; node scripts/publish-with-token.mjs`
-3. **GitHub Release 的 tarball** —— 已经做好了，v0.4.0 可匿名下载，`dsh plugin add <url>` 直接装
-
-第 3 条是**现在就能用**的那条，前两条都需要你先完成「造 token」这个动作。
-
-```powershell
-cd D:\Projects\MyProjects\dsh-resource-guard
-npm login                       # 浏览器授权
-npm publish                     # prepublishOnly 会自动 build:client + test
-npm view dsh-rampart version    # 确认
+```
+Two-factor authentication or granular access token with bypass 2fa enabled
+is required to publish packages.
 ```
 
-### 3.1 如果 `npm login` 的浏览器那一步打不开（本机 2026-10-31 实测）
+**结论：网络完全没问题，token 也是有效的，卡在「token 不许绕过 2FA」。**
+`npm whoami` 能过（读到的是公开身份），但发布要写，写就要 2FA 豁免。
 
-先分清**卡在哪一段**，三处端点是独立的，混在一起就会误判成「npm 全被墙了」：
+### 3.0 为什么这条错误没法靠重试解决
 
-| 端点 | 用途 | 本机实测 |
-|---|---|---|
-| `registry.npmjs.org` | 一切读写（含 publish、CLI 全部请求） | **200，240~850 ms** |
-| `www.npmjs.com` | 只有「人在浏览器里点授权」这一步 | **403，`cf-mitigated: challenge`** |
-| `registry.npmjs.org/-/user/org.couchdb.user:*` | legacy 登录 | **401 + `WWW-Authenticate: OTP`**（活着） |
+我用 `npm-otp` 头把三种情况都试了一遍，服务端回了**一模一样的 403**：
 
-判定方法（不用登录，30 秒出结果）：
+| 试的东西 | 服务端回答 |
+|---|---|
+| 不带 OTP | `...with bypass 2fa enabled is required...` |
+| 带假 OTP `000000` | **同一句话**，没有变成「OTP 无效」 |
+| `npm publish --otp=000000` | **同一句话** |
 
-```powershell
-npm ping                                    # 200/PONG → registry 通
-npm publish --dry-run=false --//registry.npmjs.org/:_authToken=fake
-# 报 E404/E401（服务端返回）→ 网络通，只差真 token
-# 报 ECONNREFUSED/ETIMEDOUT  → 才是网络问题
-```
+一个**正确**的 2FA 挑战会回 `401 + WWW-Authenticate: OTP`，或者带假 OTP 时明确说
+「OTP 不对」。回同一句话说明：**这个 token 在鉴权层就被判不合格，它根本没有
+「带 OTP 一起发布」这个能力。** Granular token 的权限矩阵里没有「临时输 OTP」这一项 ——
+OTP 是 Classic token 的机制。
 
-**关键事实**：`npm login --auth-type=web` 的 CLI **自己从不访问 `www.npmjs.com`**。
-它向 registry 要一对 URL，把 `https://www.npmjs.com/login?next=/login/cli/<uuid>` 打给人看，
-然后**轮询 registry 上的 `doneUrl`** 拿 token（源码：`npm-profile/lib/index.js:39-95`）。
-被 Cloudflare managed challenge 挡住的是**浏览器那一步**，不是 CLI。
+### 3.1 能走通的两条路
 
-所以有两条互不依赖的路：
+**路 A：造一个 Classic → Automation token（推荐，最快）**
 
-**路 A：在别处建一个 token（本机全程不需要 `www.npmjs.com`）**
+`www.npmjs.com` → 头像 → Access Tokens → Generate New Token → **Classic Token** →
+类型选 **Automation** → 复制。
 
-token 可以在手机、另一台机器、或任何能过 Cloudflare 的浏览器里建
-（npm 网站 → Access Tokens → Generate → **Granular**，`Read and write` + `All packages`），
-然后：
+Automation 类型的定义就是「CI 用、不弹 2FA」，它钩的正是发布权限这一项。
+现在手上这个是 Granular，所以被挡。
 
-```powershell
-$env:NPM_TOKEN = 'npm_xxxxxxxxxxxx'
-node scripts/publish-with-token.mjs
-```
+**路 B：Trusted Publishing（GitHub OIDC，无需任何 token）**
 
-这个脚本不写 `.npmrc`、不落盘，token 只在本次进程里用；它先 `whoami` 验身份，
-好把「网络不通」和「token 不对」分开报（已用假 token 验证会正确报 `token 无效`）。
+包**必须先存在**才能配，所以只适合发第二个版本及以后：
 
-**路 B：换一个能过挑战的网络去点那一下**
+1. 先用路 A 把 0.4.0 发出去
+2. npmjs.com → 包页面 → Settings → Trusted Publishing → 添加 GitHub Actions
+   （owner `tataCrayon`、repo `dsh-rampart`、workflow `publish.yml`）
+3. 之后 `.github/workflows/` 里的 `npm publish --provenance` 走 OIDC 免密钥
 
-`www.npmjs.com` 的 403 是 Cloudflare 的人机校验，datacenter/共享出口 IP 很容易被挑中
-（本机走直连与走 7897 代理都 403，落点先是 LAX 后是 HKG）。换手机热点、换家宽、
-或换一个住宅 IP 出口的节点，通常就过了。真实浏览器窗口里一般能自动通过。
+**路 C：`npm login` 交互式，发布时手输 6 位 OTP**
 
-**不要做的三件事**：
+这条路能用，但**每次发布都要有人在场**输验证码，不能进 CI。适合只发一次。
 
-- ❌ **把 registry 换成 `registry.npmmirror.com`**：它是只读镜像，`PUT` 返回 **422**，发不出去。
-- ❌ **发到 GitHub Packages**：用户 `npm i dsh-rampart` 装不到，得额外配 scope + registry + 凭证。
-- ❌ **改依赖里的 GitHub 地址**：本项目 `dependencies` 是**空的**，只有一个 peer
-  `@deepseek-ai/cordis`，全仓没有任何 `git@` / `github:` 形态的依赖。
-  `url."https://github.com/".insteadOf git@github.com:` 这类配置对本仓**零影响** ——
-  这里根本没有 GitHub 依赖可切换，它解决的是另一类问题（`npm install` 拉 git 依赖超时）。
-
-**首次发布之后**就可以不再碰 token：在 npm 网站给包配 **Trusted Publishing**（GitHub OIDC），
-之后 `.github/workflows/` 里的 `npm publish` 走 OIDC 免密钥。
-但它要求**包已经存在**才能配，所以首发这一步绕不开 token。
-
-发布前自检（**必须全绿**，`npm publish` 也会跑一遍）：
+### 3.2 判据脚本（不用猜，跑一下就知道卡在哪层）
 
 ```powershell
-npm run build:client
-npm test
-npm pack --dry-run              # 看一眼真的会打包哪些文件
+$env:NODE_AUTH_TOKEN = 'npm_…'
+node scripts\probe-npm-publish.mjs
 ```
 
-本次实测（**0.2.0**）的 `npm pack --dry-run`：**20 个文件、72.5 kB 包 / 192.9 kB 解包**。
-0.3.0 的 `files` 多了一项 `lib/reserve-store.js`；加完 locale 后 0.3.1 是 **23 个文件、
-99.8 kB 包 / 270.4 kB 解包**（`locale/en.json` 426 B、`locale/zh.json` 389 B）。
+它按层问一遍：token 有效性 → token 类型（能不能读 `/user`）→ 包名是否可用 →
+用一个**随机名空包**探测发布权限。随机名不会污染 `dsh-rampart`，鉴权失败时
+服务端根本不会建包。
 
-`package.json` 的 `files` 已收敛：只带 `lib/`、`client/source.js`、`cordis.patch.yml`、
-`locale/*.json`、启动壳的三个文件、`assets/icon-180.png`、`README.md`、`LICENSE`。
-`deploy-desktop.md` / `PUBLISHING.md` 是本机现场记录，**不发布**（含本机路径）。
+### 3.3 造 token 那一步仍然只能人手做
 
-> **`locale/*.json` 是插件的显示名与介绍**（2026-11-17 补）。DSH 的插件列表 / 插件市场
-> 不读 package.json 的 `description`，而是通过 ESM 解析 `dsh-rampart/locale/en.json` 取
-> `meta.title` / `meta.description`（`dsh-app-boot/src/package-meta.ts` 的 `readPluginMeta()`），
-> 中文界面优先取 `locale/zh.json`。所以这两个文件缺了，列表里就只剩包名加英文长描述；
-> 而且必须同时声明 `exports["./locale/*.json"]`——解析走的是真实 ESM exports，
-> 没有这条导出，`optionalResourcePath()` 会当成「资源不存在」直接回落到 package.json。
+`www.npmjs.com` 在本机被 Cloudflare 挑战（403），这是**出口 IP 信誉**问题，不是 DNS：
 
-> 不发 npm 也能用，而且是**市场接受**的做法：把 `npm pack` 的产物传到 GitHub Release，
-> 条目里用 `tarball:` 指向它即可（`tarball` 是条目的一等字段，市场站点会优先展示
-> 它而不是 git 命令）。`npm pack` 不需要登录 —— 实测在未登录状态下也能产出完整包。
->
-> 反过来，**只给 git 源对陌生人不友好**：npm 把 `github:owner/repo` 解析成
-> `ssh://git@github.com/owner/repo.git`（本仓用 `GIT_TRACE=1` 实测），没配 GitHub SSH
-> 密钥的人直接 `Permission denied (publickey)`。所以 tarball 不是锦上添花，是必需。
+```
+www.npmjs.com       系统 DNS 与阿里 223.5.5.5 → 解析结果完全相同（104.17.x.x）
+challenges.cloudflare.com 同样相同
+而 Cloudflare 页面自己写的是「您的 IP 地址(13.212.184.178)与网络机器人相同」
+   → 13.212.184.178 = Amazon Data Services Singapore，机房 IP
+```
+
+所以 `ipconfig /flushdns` 与换 DNS **都无效**（换的是问谁要地址，不是从哪来）。
+有效的是**换出口**：关代理走家庭宽带直连（`220.168.88.138`，湖南电信），
+或手机开热点。Turnstile 组件本身能加载（`challenges.cloudflare.com` 200），
+所以浏览器那一步是有机会过的。
+
+### 3.4 装不了 npm 也不影响使用
+
+GitHub Release 的 tarball 已经端到端验过：匿名下载 200、sha256 与本地一致、
+`dsh plugin add <url>` 真装得上、装完 `locale/zh.json` 是新版介绍。
+
+安装命令（不需要任何凭证）：
+
+```powershell
+dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.4.0/dsh-rampart.tgz
+```
+
+一旦 npm 通了，这条可以换成更短的 `dsh plugin --profile web add dsh-rampart`，
+两条装的是同一份东西。
 
 ---
 

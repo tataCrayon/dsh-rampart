@@ -115,7 +115,9 @@
     "launch": "node scripts/launch.mjs",
     "publish:token": "node scripts/publish-with-token.mjs",
     "prepublishOnly": "npm run build:client && npm test && npm run soak",
-    "check:workflow": "node scripts/check-workflow-scripts.mjs .github/workflows/publish.yml .github/workflows/npm-access.yml"
+    "check:workflow": "node scripts/check-workflow-scripts.mjs .github/workflows/publish.yml .github/workflows/npm-access.yml",
+    "probe:npm-web": "node scripts/probe-npm-web.mjs",
+    "probe:npm-publish": "node scripts/probe-npm-publish.mjs"
   },
   "dsh": {
     "bundle": {

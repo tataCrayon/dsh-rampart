@@ -87,11 +87,19 @@
 dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.4.0/dsh-rampart.tgz
 ```
 
-> **为什么不是 `dsh plugin add dsh-rampart`。** 本机的 `registry.npmjs.org` 是通的
-> （`npm ping` 200/PONG，`PUT` 也真能到达服务端），但 `www.npmjs.com` 被 Cloudflare
-> managed challenge 挡住（403），而「在浏览器里点授权」那一步恰好只能走它。
-> 换句话说：**不是网络不通，是缺一个 token**。拿到 token 后一条命令就能发，见
-> [`PUBLISHING.md`](PUBLISHING.md) §3。
+> **为什么不是 `dsh plugin add dsh-rampart`。** 不是网络问题 —— `registry.npmjs.org`
+> 通着，`npm ping` 是 PONG，用一个有效 token 请求 `PUT` 也能到达服务端。卡在
+> **token 的 2FA 豁免**上：发布被拒，原话是
+>
+> ```
+> Two-factor authentication or granular access token with bypass 2fa enabled
+> is required to publish packages.
+> ```
+>
+> 手上那个是 Granular token，`GET /-/npm/v1/user` 被 403 挡住就是证据；而
+> `npm-otp` 头带不带、带对带错，服务端回的都是**同一句话** —— 说明它在鉴权层
+> 就被判不合格，压根没有「临时输 OTP」这个能力。要通，需要一个 **Classic →
+> Automation** 类型的 token。详见 [`PUBLISHING.md`](PUBLISHING.md) §3。
 >
 > 也不要退回 `add github:tataCrayon/dsh-rampart` —— npm 会把它解析成
 > `ssh://git@github.com/...`，没配 GitHub SSH 密钥的人直接 `Permission denied (publickey)`。
