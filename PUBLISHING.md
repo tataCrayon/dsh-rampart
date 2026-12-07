@@ -198,11 +198,11 @@ GitHub Release 的 tarball 已经端到端验过：匿名下载 200、sha256 与
 安装命令（不需要任何凭证）：
 
 ```powershell
-dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.4.0/dsh-rampart.tgz
+dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.4.1/dsh-rampart.tgz
 ```
 
-一旦 npm 通了，这条可以换成更短的 `dsh plugin --profile web add dsh-rampart`，
-两条装的是同一份东西。
+npm 通了之后可以换成更短的 `dsh plugin --profile web add dsh-rampart`，
+两条装的是同一份东西（`shasum` 与 registry 上的 `dist.shasum` 逐位一致）。
 
 ### 3.5 已发出去了：实操记录（2026-12-05）
 
@@ -265,6 +265,94 @@ registry=https://registry.npmjs.org/
 > `ArgumentException`，而 `Set-Content` 写回时还会把 UTF-8 弄坏 —— 本次就把
 > `PUBLISHING.md` 写成了 28 字节。要么用 Node 的 `readFileSync(p,'utf8')` +
 > `writeFileSync(p,t,'utf8')`，要么用 `edit` 工具做定点替换。
+
+### 3.7 发完立刻装不到新版，别急着怀疑发布失败
+
+**这不是本仓库的坑，是 pnpm 的，但它浪费的时间比前面所有坑加起来都多。**
+
+现象：`npm view dsh-rampart dist-tags.latest` 已经说 `0.4.1` 了，
+`dsh plugin --profile web add dsh-rampart` 装进去的却是 `0.4.0`。
+
+原因：pnpm 的供应链保护 `minimumReleaseAge`，**默认 1440 分钟（24 小时）**。
+刚发布的版本先不进候选集，留一个撤回/投毒的观察窗。npm CLI 没有这个逻辑，
+所以 `npm install dsh-rampart` 拿的是新版 —— 同一个包两种包管理器行为不同，
+很容易被误读成「发布没成功」。
+
+**为什么它是「装到旧版」而不是报错**：配套开关 `minimumReleaseAgeStrict`
+只在**你自己显式配了** `minimumReleaseAge` 时才默认 `true`，用内置默认值时是 `false`。
+非严格模式会**回落到满足条件的旧版本**，于是现场表现是「装成功了，但装的是旧的」。
+这比直接报错难查 —— 全程没有任何红色输出。
+
+**它拦的是解析，不只是挑 latest。** 这两个写法都会停在旧版：
+
+```
+pnpm add dsh-rampart                      → ^0.4.0，装成 0.4.0
+dependencies 里写 ^0.4.0 再 pnpm install  → 0.4.0
+```
+
+钉死版本号才绕得过去（精确版本不参与解析）：
+
+```
+pnpm add dsh-rampart@0.4.1                → 0.4.1
+```
+
+**排错时我用过但全都无关的线索**（记下来，下次直接跳过）：
+
+| 试过 | 结果 | 说明 |
+|---|---|---|
+| 删 pnpm metadata 缓存 | 仍是 0.4.0 | 不是缓存问题 |
+| 换全新 `storeDir` | 仍是 0.4.0 | 不是 store 问题 |
+| 查 registry 精简文档（`install-v1+json`）的 `latest` | 0.4.1 | 不是 CDN 分叉 |
+| 查腾讯镜像的 `latest` | 0.4.1 | 不是镜像滞后 |
+| 查 `pnpm view` / `npm view` | 都是 0.4.1 | 元数据一致，问题在解析 |
+| **加 `minimumReleaseAge: 0`** | **0.4.1** | ← 真因 |
+
+**两种解法，代价不同**：
+
+```yaml
+# 推荐：只豁免这一个包，别的依赖照旧守着 24 小时
+minimumReleaseAgeExclude:
+  - dsh-rampart
+```
+
+```yaml
+# 粗暴：对所有包关掉冷却期
+minimumReleaseAge: 0
+```
+
+> 第二种还有个副作用：一旦**显式**写了 `minimumReleaseAge`，
+> `minimumReleaseAgeStrict` 就默认变成 `true` —— 没满足冷却期的版本不再「回落」，
+> 而是让解析**直接失败**。所以把 `minimumReleaseAge: 0` 一整行删掉时，
+> 现场表现会从「装旧版」突然变成「报错」，看起来像改坏了。
+
+**验证自己是不是撞上了它**（一条命令，只写 lockfile、不落 node_modules）：
+
+```powershell
+pnpm install --lockfile-only
+Select-String pnpm-lock.yaml -Pattern 'dsh-rampart' -Context 0,2
+```
+
+输出长这样，看 `version:` 那一行：
+
+```
+      dsh-rampart:
+        specifier: ^0.4.0
+        version: 0.4.0(@deepseek-ai/cordis@4.1.0)     ← 这就是被冷却期压住的证据
+```
+
+如果想要一个有对照的判定，加一行 `minimumReleaseAge: 0` 到 `pnpm-workspace.yaml`
+再跑同一条命令：版本变了就证明是冷却期，没变才是发布本身有问题。
+
+> `pnpm add --dry-run` **不存在**（会打印 usage 并 exit 2），别试。
+> `pnpm outdated` 也不受冷却期影响（两种设置下都不报新版本），同样不能当判据。
+> 上面这条 `--lockfile-only` 是实测里唯一干净可用的。
+
+**对发布者的实际影响**：发完新版之后 24 小时内，任何 `minimumReleaseAge` 用默认值的
+pnpm 用户（也就是绝大多数）都装不到它。所以 README 的「装法」里必须有一个
+「钉版本号」的备选，否则新版本等于隐形一天。这一点在 0.4.1 之后加进了 README。
+
+> 顺带记一个语义差别，免得下次再绕：`trustPolicy: "no-downgrade"`（pnpm 另一项供应链设置）
+> 管的是「不要从已知安全版本降到有问题的版本」，和这条冷却期是两回事，别混着查。
 
 ---
 

@@ -99,6 +99,103 @@ dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/
 > `ssh://git@github.com/...`，没配 GitHub SSH 密钥的人直接 `Permission denied (publickey)`。
 > 上面两条都走 HTTPS，不需要任何凭证。
 
+### ⚠️ 刚发的新版，`dsh plugin add` 可能装到旧版
+
+**现象**：`npm view dsh-rampart version` 说 `0.4.1`，但 `dsh plugin add dsh-rampart`
+装进去的是 `0.4.0`，`package.json` 里写的是 `^0.4.0`。
+
+**这不是插件的问题，也不是 registry 没更新。** 是 pnpm 的供应链保护
+`minimumReleaseAge`：**默认 1440 分钟（24 小时）**，刚发布的版本先不进候选集，
+给撤回/投毒留一个观察窗（官方说法：多数恶意版本会在一小时内被发现并下架）。
+
+`npm install` 没这个逻辑，所以它拿的是新版 —— 这也解释了为什么同一个包在两种包管理器下
+行为不同。
+
+**为什么它是「装到旧版」而不是「报错」**：`minimumReleaseAge` 有个配套开关
+`minimumReleaseAgeStrict`，**只有你自己显式配了 `minimumReleaseAge` 才默认 true**，
+用内置默认值时是 false。非严格模式下的行为是**回落到一个满足条件的旧版本**，
+而不是让解析失败。所以现场表现是「装成功了，但装的是旧的」——
+比报错更难查，因为它一路都是绿的。
+
+它拦的是**解析**这一步，不只是「挑 latest」。所以两种写法都会停在旧版：
+
+```
+pnpm add dsh-rampart              → ^0.4.0 / 装成 0.4.0   # 挑 latest 被拦
+dependencies: { dsh-rampart: "^0.4.0" }  + pnpm install
+                                  → 0.4.0                # 范围解析也被拦
+```
+
+反过来说，**钉死版本号就完全绕开解析**：
+
+```
+pnpm add dsh-rampart@0.4.1        → 0.4.1                 # 精确版本不解析，直接装
+```
+
+**自己验证一遍**（三个判据互相对照，别只看一个）：
+
+```powershell
+# 1) registry 自己怎么认 latest（这个是准的）
+npm view dsh-rampart dist-tags.latest          # → 0.4.1
+
+# 2) pnpm 怎么认 latest（也是准的，说明数据没问题）
+pnpm view dsh-rampart version                  # → 0.4.1
+
+# 3) 但真正装的时候会被冷却期拦住
+pnpm add dsh-rampart                           # → 装成 0.4.0
+```
+
+想在不装任何东西的前提下确认，用 `--lockfile-only`（只写 lockfile，不落 `node_modules`）：
+
+```powershell
+pnpm install --lockfile-only
+Select-String pnpm-lock.yaml -Pattern 'dsh-rampart' -Context 0,2
+```
+
+输出里看 `version:` 那一行：`version: 0.4.0(...)` 就是被冷却期压住了，
+`version: 0.4.1(...)` 说明冷却期已过。
+
+> `pnpm add --dry-run` 不存在（打印 usage 后 exit 2），`pnpm outdated` 也不受冷却期影响，
+> 两个都不能当判据。
+
+**立刻要装到新版**，三个办法（按推荐度排）：
+
+```powershell
+# A. 钉死版本号 —— 绕开解析这一步，最直接，不动任何全局设置
+dsh plugin --profile web add dsh-rampart@0.4.1
+```
+
+```yaml
+# B. 只给这一个包开豁免（改 profile 的 pnpm-workspace.yaml）
+#    比关掉整条冷却期安全得多：别的包照旧守着那 24 小时
+packages:
+  - .
+minimumReleaseAgeExclude:
+  - dsh-rampart
+```
+
+```yaml
+# C. 彻底关掉冷却期（同样改 pnpm-workspace.yaml）
+#    慎用：对所有包都放弃那 24 小时的观察窗
+minimumReleaseAge: 0
+```
+
+> C 还有一个副作用值得知道：一旦**显式**写了 `minimumReleaseAge`，
+> `minimumReleaseAgeStrict` 就默认变成 `true`。那是另一种行为 ——
+> 没满足冷却期的版本不再「回落到旧版」，而是让解析**直接失败**。
+> 所以从「置 0」改回「删掉这一行」时，现场表现会从「装旧版」突然变成「报错」。
+
+**或者什么都不做，等满 24 小时。** 冷却期是按 `time` 字段算的：
+
+```
+0.4.1 发布于 2026-12-07T10:02:27Z
+→ 2026-12-08 18:02（北京时间）之后自动可装
+```
+
+> 这条坑值得单独写一段，因为它**长得像发布失败**：版本号查得到、页面能打开、
+> 但装上去就是旧的。我第一反应是去查 registry 的 CDN 缓存和 pnpm 的 metadata 缓存，
+> 删缓存、换全新 store 目录都试过，全是 0.4.0 —— 真正的原因是 pnpm 的冷却期。
+> 转折点在「显式钉版本就能装到新版」：打包与 registry 都没问题，被压住的是**解析**。
+
 > ⚠️ 与 npm 上已存在的 `dsh-resource-guard`（另一个作者的本地模型内存信号量插件）
 > **不是同一个东西**。本插件原名就是那个，为避让而改名。
 
