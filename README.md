@@ -81,29 +81,23 @@
 > **软层默认开、硬层默认关**，因为两者的错误代价差一个数量级：软层调错了最多「多拦几条」，
 > 一步能调回来；硬层撞上了就是不可捕获的退出。所以硬顶必须由你亲手决定。
 
-## 装法（暂时走 tarball，不走 npm）
+## 装法
+
+```powershell
+dsh plugin --profile web add dsh-rampart
+```
+
+已发布到 npm，`npm view dsh-rampart version` → `0.4.0`（2026-12-05）。
+
+**不想走 npm**（或装内网隔离的机器）可以用 GitHub Release 的 tarball，装的是同一份东西：
 
 ```powershell
 dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.4.0/dsh-rampart.tgz
 ```
 
-> **为什么不是 `dsh plugin add dsh-rampart`。** 不是网络问题 —— `registry.npmjs.org`
-> 通着，`npm ping` 是 PONG，用一个有效 token 请求 `PUT` 也能到达服务端。卡在
-> **token 的 2FA 豁免**上：发布被拒，原话是
->
-> ```
-> Two-factor authentication or granular access token with bypass 2fa enabled
-> is required to publish packages.
-> ```
->
-> 手上那个是 Granular token，`GET /-/npm/v1/user` 被 403 挡住就是证据；而
-> `npm-otp` 头带不带、带对带错，服务端回的都是**同一句话** —— 说明它在鉴权层
-> 就被判不合格，压根没有「临时输 OTP」这个能力。要通，需要一个 **Classic →
-> Automation** 类型的 token。详见 [`PUBLISHING.md`](PUBLISHING.md) §3。
->
-> 也不要退回 `add github:tataCrayon/dsh-rampart` —— npm 会把它解析成
+> **别用 `add github:tataCrayon/dsh-rampart`。** npm 会把它解析成
 > `ssh://git@github.com/...`，没配 GitHub SSH 密钥的人直接 `Permission denied (publickey)`。
-> 上面的 tarball 走 HTTPS，不需要任何凭证。
+> 上面两条都走 HTTPS，不需要任何凭证。
 
 > ⚠️ 与 npm 上已存在的 `dsh-resource-guard`（另一个作者的本地模型内存信号量插件）
 > **不是同一个东西**。本插件原名就是那个，为避让而改名。
@@ -798,11 +792,11 @@ node scripts\rampartd.mjs release                         # 释放（关句柄�
 
 ## 实测证据
 
-### 单元 / 集成测试（228 条全绿）
+### 单元 / 集成测试（241 条全绿）
 
 ```powershell
 npm test
-# ℹ tests 228  ℹ pass 228  ℹ fail 0
+# ℹ tests 241   ℹ pass 241   ℹ fail 0
 ```
 
 覆盖：阈值分级、迟滞、重活判定、决策、配置校验、**预占线（拦截线取 max(critical, 预占) /
@@ -1169,6 +1163,7 @@ lib/budget.js      预算层的纯函数：预算推导、并发额度、速率�
 lib/hardcap.js     硬顶层：Job 缓冲区布局、CPU 速率换算（类 15）、状态文件归一化与过期判定、覆盖率判定
 lib/profile-config.js 只给 rampartd 用的小解析器：从 profile 的 cordis.patch.yml 读 hardCap* 三个默认值（只认扁平标量，不引 YAML 库）
 lib/workflow-scripts.js workflow 里 run: 脚本的结构检查（只在开发期用，不随包发布）
+lib/npm-publish-diagnose.js npm 发布失败的判读：把「一句 403」拆成 token 无效 / 权限不足 / 缺 Bypass 2FA / 版本已存在
 lib/host-api.js    /rampart/api 的 HTTP 处理器（stats / gc / reserve / 404 / 405 / 501）
 lib/reserve-store.js 预占用户层：读/写/删 `<profile>/rampart.reserve.json`（原子替换，坏文件回落）
 lib/gc.js          本进程 V8 堆的强制回收（不需要 --expose-gc 启动参数）
@@ -1191,7 +1186,7 @@ scripts/soak.mjs   可靠性浸泡（泄漏、并发门禁、迟滞抖动、disp
 scripts/preview-panel.mjs 用无头 Chrome 把面板截成图（验观感，不跑 DSH）
 scripts/*-probe.js 只在 .verify profile 里挂载的探针
 scripts/probe-*.cjs 一次性诊断探针（错误码、偏移量），留着是因为它们是那些教训的证据
-test/              228 条（budget 28 / pressure 32 / tree-stats 16 / guardian 38 / config 15 / host-api 18 / reserve-store 10 / hardcap 17 / profile-config 6 / integration 5 / disabled-sampling 1 / workflow-scripts 12 / client 契约 30）
+test/              241 条（budget 28 / pressure 32 / tree-stats 16 / guardian 38 / config 15 / host-api 18 / reserve-store 10 / hardcap 17 / profile-config 6 / integration 5 / disabled-sampling 1 / workflow-scripts 12 / npm-publish-diagnose 13 / client 契约 30）
 ```
 
 发布相关的信息（命名取舍、npm/GitHub/市场三处各要什么、格式 1 索引示例）见

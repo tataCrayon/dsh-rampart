@@ -50,7 +50,8 @@
     "dsh-guarded.cmd",
     "assets/icon-180.png",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "lib/npm-publish-diagnose.js"
   ],
   "keywords": [
     "deepseek",

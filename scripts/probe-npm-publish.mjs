@@ -10,33 +10,71 @@
  * is required to publish packages.
  * ```
  *
- * 这句话把所有可能性混在一起：token 类型不对、权限不够、账号要 2FA、包名被占……
- * 靠改一条命令重试是分不清的。本探针把每层单独问一遍：
+ * 这句话把所有可能性混在一起。判读逻辑在 `lib/npm-publish-diagnose.js`（有单测），
+ * 这里只负责发请求与打印。
  *
- *   1. `GET /-/whoami` —— token 有效性（200 说明 token 本身是活的）
- *   2. `GET /-/npm/v1/user` —— token 的类型（Classic 能读，Granular 通常不能）
- *   3. `GET` 包名 —— 名字是否已被占用
- *   4. `PUT` 一个**包名不冲突**的最小包 —— 探测发布权限，且不会污染目标包名
+ * ## 一条重要的设计约束：不做有副作用的事
  *
- * ## 关于第 4 步为什么是安全的
+ * 早先的版本用**随机名空包**去试探发布权限 —— 结果被 npm 风控判成垃圾包
+ * （`Package name triggered spam detection`），既探不到真实权限，又可能留下垃圾。
  *
- * 它发的是一个随机名（`rampart-probe-<时间戳>`）的 1 KB 空包，只为看服务端怎么拒绝。
- * **只发一次、发完立刻尝试 unpublish**。如果你的账号没有 2FA 豁免，这次请求会在
- * 鉴权层就被拒绝，根本不会产生包 —— 这正是我们想要的结论。
+ * 现在改用一条**零副作用**的判据：把**已经发布过的版本**再 PUT 一次。服务端会在
+ * 「鉴权 + 版本冲突」阶段就拒绝，不写任何东西，而三种情况的回答互不相同
+ * （详见 `classifyPublishResponse` 的注释）。
  *
  * ## 用法
  *
  * ```powershell
- * $env:NODE_AUTH_TOKEN = 'npm_…'
- * node scripts/probe-npm-publish.mjs
+ * # token 从环境变量拿，或自动读 ~/.npmrc
+ * node scripts/probe-npm-publish.mjs [包名]
  * ```
+ *
+ * 不给包名时默认 `dsh-rampart`。
  */
 
-const REGISTRY = 'https://registry.npmjs.org/'
-const token = process.env.NODE_AUTH_TOKEN?.trim()
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
 
-if (token === undefined || token === '') {
-  console.error('缺 NODE_AUTH_TOKEN。先设置：$env:NODE_AUTH_TOKEN = \'npm_…\'')
+import {
+  classifyPublishResponse,
+  classifyTokenType,
+  explainFirstPublish,
+  VERDICTS,
+} from '../lib/npm-publish-diagnose.js'
+
+const REGISTRY = 'https://registry.npmjs.org/'
+
+/**
+ * 取 token：优先环境变量，退回落盘的用户级 `.npmrc`。
+ *
+ * 支持回落是有意的 —— 本机已经把 token 配进 `~/.npmrc`，不该为了跑探针
+ * 再手工 export 一遍；而同理，也不能把 token 打在命令行里（会进 shell 历史）。
+ * @returns {string} token 原文。
+ */
+function readToken() {
+  const fromEnv = process.env.NODE_AUTH_TOKEN?.trim()
+  if (fromEnv !== undefined && fromEnv !== '') return fromEnv
+
+  const npmrc = join(homedir(), '.npmrc')
+  try {
+    const text = readFileSync(npmrc, 'utf8')
+    const match = /^\s*\/\/registry\.npmjs\.org\/:_authToken\s*=\s*(\S+)\s*$/m.exec(text)
+    if (match !== null) {
+      console.log(`（token 来自 ${npmrc}）`)
+      return match[1]
+    }
+  } catch {
+    // 文件不存在就继续往下走，交给调用方报错。
+  }
+  return ''
+}
+
+const token = readToken()
+if (token === '') {
+  console.error('找不到 npm token。')
+  console.error('设置环境变量：$env:NODE_AUTH_TOKEN = \'npm_…\'')
+  console.error('或写进用户级 .npmrc：//registry.npmjs.org/:_authToken=npm_…')
   process.exit(1)
 }
 
@@ -69,68 +107,83 @@ async function call(url, options = {}) {
   return { status: response.status, headers: response.headers, json, text }
 }
 
+/**
+ * 打印判读结论。
+ * @param {{verdict: string, detail: string, advice: string}} result 判读结果。
+ * @returns {void}
+ */
+function report(result) {
+  const mark = result.verdict === VERDICTS.PERMISSION_OK || result.verdict === VERDICTS.PUBLISHED ? '✔' : '✗'
+  console.log(`  ${mark} 结论: ${result.verdict}`)
+  console.log(`    依据: ${result.detail}`)
+  console.log(`    下一步: ${result.advice}`)
+}
+
 console.log('=== 1) token 是否有效 ===')
 const who = await call(`${REGISTRY}-/whoami`)
-console.log(`  GET /-/whoami → ${who.status} ${typeof who.json === 'object' ? JSON.stringify(who.json) : who.json}`)
+const whoName = typeof who.json === 'object' ? (who.json.username ?? '') : ''
+console.log(`  GET /-/whoami → ${who.status}${whoName === '' ? '' : ` (${whoName})`}`)
 if (who.status !== 200) {
-  console.error('  token 无效或已过期，先解决这个再看别的。')
+  report(classifyPublishResponse({ status: 404, body: 'whoami failed' }))
   process.exit(1)
 }
 
 console.log('')
-console.log('=== 2) token 类型（Classic 能读 /user，Granular 一般不能）===')
+console.log('=== 2) token 类型 ===')
 const user = await call(`${REGISTRY}-/npm/v1/user`)
-if (user.status === 200 && typeof user.json === 'object') {
-  const tfa = user.json.tfa ?? user.json.twoFactorEnabled ?? '(未返回)'
-  console.log(`  GET /-/npm/v1/user → 200`)
-  console.log(`  账号: ${user.json.name ?? user.json.username ?? '(未知)'}`)
-  console.log(`  2FA : ${JSON.stringify(tfa)}`)
-  console.log('  → 能读 /user，说明这是 **Classic token**（Granular 会被 403 挡住）')
-} else {
-  console.log(`  GET /-/npm/v1/user → ${user.status}（读不到，通常是 Granular token）`)
-}
+const tokenType = classifyTokenType(user.status)
+console.log(`  GET /-/npm/v1/user → ${user.status}`)
+console.log(`  类型: ${tokenType.type}`)
+console.log(`  依据: ${tokenType.detail}`)
 
 console.log('')
-console.log('=== 3) 目标包名是否已被占用 ===')
+console.log('=== 3) 目标包名 ===')
 const pkgName = process.argv[2] ?? 'dsh-rampart'
 const existing = await call(`${REGISTRY}${encodeURIComponent(pkgName)}`)
-console.log(`  GET /${pkgName} → ${existing.status}${existing.status === 404 ? '（可用）' : '（已存在）'}`)
+const versions = existing.status === 200 && typeof existing.json === 'object'
+  ? Object.keys(existing.json.versions ?? {})
+  : []
+console.log(`  GET /${pkgName} → ${existing.status}`)
+if (versions.length > 0) {
+  const latest = existing.json['dist-tags']?.latest ?? '(none)'
+  console.log(`  已有版本: ${versions.join(', ')}`)
+  console.log(`  latest  : ${latest}`)
+} else {
+  console.log('  还没有已发布版本（首发）')
+}
 
 console.log('')
-console.log('=== 4) 发布权限探测（发一个随机名空包，立刻撤）===')
-const probeName = `dsh-rampart-probe-${Date.now().toString(36)}`
-const manifest = {
-  _id: probeName,
-  name: probeName,
-  description: 'throwaway probe; safe to ignore',
-  'dist-tags': { latest: '0.0.1' },
-  versions: {
-    '0.0.1': {
-      name: probeName,
-      version: '0.0.1',
-      description: 'throwaway probe; safe to ignore',
-      dist: { shasum: '0'.repeat(40), integrity: 'sha512-' + 'A'.repeat(86) + '==' },
+if (versions.length === 0) {
+  console.log('=== 4) 发布权限 ===')
+  console.log(`  ${explainFirstPublish().split('\n').join('\n  ')}`)
+  console.log('')
+  console.log('  首发就用 `npm publish`，然后按它回的那句话对照 PUBLISHING.md §3.5。')
+} else {
+  console.log('=== 4) 发布权限（零副作用判据：重发已有版本）===')
+  const probeVersion = existing.json['dist-tags']?.latest ?? versions[versions.length - 1]
+  const manifest = {
+    _id: pkgName,
+    name: pkgName,
+    'dist-tags': { [existing.json['dist-tags']?.latest === probeVersion ? 'latest' : 'probe']: probeVersion },
+    versions: {
+      [probeVersion]: {
+        name: pkgName,
+        version: probeVersion,
+        dist: { shasum: '0'.repeat(40), integrity: `sha512-${'A'.repeat(86)}==` },
+      },
     },
-  },
-  _attachments: {},
-}
-const put = await call(`${REGISTRY}${probeName}`, { method: 'PUT', body: manifest })
-console.log(`  PUT /${probeName} → ${put.status}`)
-const challenge = put.headers.get('www-authenticate')
-if (challenge !== null) console.log(`  WWW-Authenticate: ${challenge}`)
-if (put.status === 403) {
-  const message = typeof put.json === 'object' ? (put.json.error ?? JSON.stringify(put.json)) : String(put.json)
-  console.log(`  服务端原话: ${message}`)
-  if (/two-factor/i.test(message)) {
-    console.log('')
-    console.log('  判读：token 本身有效，但**账号开了 2FA，且这个 token 不许绕过 2FA**。')
-    console.log('  可选的出路（按可行性排）：')
-    console.log('    a) 造一个 **Automation / Granular + Bypass 2FA** 的 token（npm 正在收紧这条路）')
-    console.log('    b) 用 **Trusted Publishing（GitHub OIDC）** —— 包必须先存在，首发不行')
-    console.log('    c) 发布时手输 6 位 OTP：npm publish --otp=<code>')
+    _attachments: {},
   }
-} else if (put.status === 201 || put.status === 200) {
-  console.log('  → 发布权限**是有的**（这也说明刚才失败与权限无关，是别的原因）')
-  const del = await call(`${REGISTRY}${probeName}/-rev/${put.json?.rev ?? ''}`, { method: 'DELETE' })
-  console.log(`  清理探测包 → ${del.status}`)
+  const put = await call(`${REGISTRY}${encodeURIComponent(pkgName)}`, { method: 'PUT', body: manifest })
+  console.log(`  PUT /${pkgName}（重发 ${probeVersion}）→ ${put.status}`)
+  const errorField = typeof put.json === 'object' ? (put.json.error ?? put.json.message ?? '') : ''
+  if (errorField !== '') console.log(`  服务端原话: ${errorField}`)
+  report(classifyPublishResponse({ status: put.status, error: errorField, body: put.text }))
+  console.log('')
+  console.log('  （这条判据不会写入任何东西：版本已存在，服务端在鉴权/冲突阶段就拒绝。）')
 }
+
+console.log('')
+console.log('=== 备注 ===')
+console.log('  想确认能不能发**新版本**，唯一的办法是升版本号后真发一次。')
+console.log('  缺 Bypass 2FA 会在鉴权层被拒，不会留下半个包，所以试的成本很低。')

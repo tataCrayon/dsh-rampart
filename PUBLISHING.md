@@ -36,7 +36,9 @@
 
 ---
 
-## 1. 已经做完了什么（2026-10-31）
+## 1. 已经做完了什么
+
+**2026-10-31 那次：**
 
 - [x] 包名、仓库地址、`author`、`license`、`homepage`、`bugs`、`publishConfig` 补齐
 - [x] `engines.dsh: ">=0.2.1-rc.1"` —— 市场靠它算兼容性；**故意不写 `os: ["win32"]`**
@@ -45,13 +47,18 @@
 - [x] `dsh.bundle.patch` + `cordis.patch.yml` + `dsh.client` 三件套齐
 - [x] `LICENSE`（MIT）、`assets/icon-180.png`（市场卡片图标）、`assets/icon-1024.png`（宣传图）
 - [x] GitHub 仓库 `tataCrayon/dsh-rampart` 已建，`dsh-plugin` 等 topic 已打
-- [x] **代码已推到 master**，`c89453d2eaa38ed116dd7d5b3c1184bfa3d380c3`
-- [x] 单测全绿（`npm test`，**0.3.0 起是 134 条**）；`npm run verify` 四条全 PASS、
-      `verify:pill` 与 `verify:profile` 全 PASS
-- [x] `npm publish --dry-run` 通过（**0.2.0 实测**：20 个文件、72.5 kB 包、192.9 kB 解包，
-      不含 `.scratch/`；0.3.0 多了 `lib/reserve-store.js`，文件数要重数）
 
-**还差两步**：发到 npm、提市场条目。下面逐步给命令。
+**2026-12-05 补上的：**
+
+- [x] **`npm publish` 真的成功了** —— `dsh-rampart@0.4.0` 在 registry 上，
+      `dist-tags.latest` 指向它，`gitHead` = `d8b7aca`
+- [x] 本机 `~/.npmrc` 配好用户级 token，`npm whoami` 不带参数就能过
+- [x] GitHub Release `v0.4.0` 的 tarball 可匿名下载，`dsh plugin add <url>` 端到端验过
+- [x] 单测 **228 条全绿**；`npm run verify` 七条真机验收全 PASS
+- [x] 新增两个判据脚本：`probe-npm-publish.mjs`（token 能不能发）、
+      `probe-npm-web.mjs`（换 DNS 有没有用）
+
+**还没做**：Trusted Publishing（需要包已存在，现在可以配了）、市场条目 PR。
 
 ---
 
@@ -85,7 +92,11 @@ git push -u origin master
 
 ## 3. 发到 npm
 
-**当前状态（2026-12-05 实测，三次探测的结论都不一样，按时间往下读）：**
+> **已经发成功了：`dsh-rampart@0.4.0`，2026-12-05。** 想要「怎么发」直接跳到 §3.5。
+> 下面 §3.0~§3.4 是**排查过程**，留着是因为它记下了三条死路 ——
+> 尤其是「`npm-otp` 带了也没用」这一条，不写下来下一个人会再试一遍。
+
+**排查起点（2026-12-05 实测）：**
 
 | 端点 | 结果 | 说明 |
 |---|---|---|
@@ -120,28 +131,37 @@ is required to publish packages.
 「带 OTP 一起发布」这个能力。** Granular token 的权限矩阵里没有「临时输 OTP」这一项 ——
 OTP 是 Classic token 的机制。
 
-### 3.1 能走通的两条路
+### 3.1 能走通的方式
 
-**路 A：造一个 Classic → Automation token（推荐，最快）**
+**方式 A：Granular token + 勾上「Bypass two-factor authentication (2FA)」**（已实测可行）
 
-`www.npmjs.com` → 头像 → Access Tokens → Generate New Token → **Classic Token** →
-类型选 **Automation** → 复制。
+npm 现在**不再提供 Classic token** —— `Generate New Token` 直接进的就是
+`New Granular Access Token` 表单，没有 Classic 选项。所以要勾的就是那张表单里的
+`Bypass two-factor authentication (2FA)` 复选框。
 
-Automation 类型的定义就是「CI 用、不弹 2FA」，它钩的正是发布权限这一项。
-现在手上这个是 Granular，所以被挡。
+配套三处必须同时对，缺一个都是同一个 403：
 
-**路 B：Trusted Publishing（GitHub OIDC，无需任何 token）**
+| 字段 | 值 |
+|---|---|
+| Bypass 2FA | ☑ 勾上 |
+| Permissions | `Read and write` |
+| Packages and scopes | `All packages` |
+
+**方式 B：Trusted Publishing（GitHub OIDC，无需任何 token）**
 
 包**必须先存在**才能配，所以只适合发第二个版本及以后：
 
-1. 先用路 A 把 0.4.0 发出去
+1. 先用方式 A 把 0.4.0 发出去（已完成）
 2. npmjs.com → 包页面 → Settings → Trusted Publishing → 添加 GitHub Actions
    （owner `tataCrayon`、repo `dsh-rampart`、workflow `publish.yml`）
 3. 之后 `.github/workflows/` 里的 `npm publish --provenance` 走 OIDC 免密钥
 
-**路 C：`npm login` 交互式，发布时手输 6 位 OTP**
+**方式 C：`npm login` 交互式，发布时手输 6 位 OTP**
 
-这条路能用，但**每次发布都要有人在场**输验证码，不能进 CI。适合只发一次。
+这条路对 **Granular** token 无效（实测：带假 OTP 回的还是
+「需要 bypass 2fa」同一句话）。它只在账号 2FA 模式被改成
+`Authorization only` 时才有意义 —— 那时发布根本不需要第二因子。
+不建议为了它降低账号安全等级。
 
 ### 3.2 判据脚本（不用猜，跑一下就知道卡在哪层）
 
@@ -183,6 +203,68 @@ dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/
 
 一旦 npm 通了，这条可以换成更短的 `dsh plugin --profile web add dsh-rampart`，
 两条装的是同一份东西。
+
+### 3.5 已发出去了：实操记录（2026-12-05）
+
+上面 3.0~3.4 是**排查过程**，保留是因为它记录了三条死路。下面这一段才是**真正跑通的那一次**。
+
+**结论先说**：`0.4.0` 已发布，`npm view dsh-rampart version` → `0.4.0`。
+
+真正可用的 token 形状：
+
+| 项 | 值 | 备注 |
+|---|---|---|
+| 类型 | **Granular Access Token** | Classic 已经不再提供，页面上只有 Granular |
+| **Bypass two-factor authentication (2FA)** | **☑ 勾上** | 就是这一项决定能不能发布 |
+| Permissions | `Read and write` | `No access` 也会 403，且报错与权限无关时长得一样 |
+| Packages and scopes | `All packages` | 首个版本时包还不存在，选不了具体的 |
+| Allowed IP ranges | 留空 | 填了会把 token 绑在某条出口上 |
+| Expiration | 建议 7~30 天 | 发完就转 OIDC，不留长期凭证 |
+
+**为什么 3.1 说的「Classic → Automation」走不通**：那个页面现在只给 Granular（用户截图
+确认过，`Generate New Token` 直接进的就是 `New Granular Access Token` 表单）。
+所以 §3.1 的路 A 应当读成「Granular + 勾 Bypass 2FA」，不要再去页面上找 Classic。
+
+**两个中途踩的坑，报错都极具误导性**：
+
+1. **`E409 Cannot publish over previously staged version "0.4.0"`**
+   第一次 `npm publish` 其实**成功了**，只是 registry 的 CDN 有缓存延迟，
+   `GET /dsh-rampart` 还返回旧的元数据（只看到 `0.0.0-stage` 占位符）。
+   重试就变成 409。正确做法是直接查版本端点 `GET /dsh-rampart/0.4.0`，
+   或者带 `cache-control: no-cache` 再取一次包文档 —— 别急着改版本号重发。
+
+2. **`Package name triggered spam detection`**
+   我写探针时用随机包名 `dsh-rampart-probe-xxxx` 试探发布权限，被风控拦了。
+   这**不是** token 的问题，换成真实包名就正常。探针已改成默认探真实包名。
+
+**`0.0.0-stage` 占位符**是 npm 新的 staged publishing 机制留下的。它不影响 `latest`。
+但**勾了 Bypass 2FA 的 granular token 删不掉它**：
+
+```
+npm unpublish dsh-rampart@0.0.0-stage --force
+→ 403 Granular access tokens that bypass two-factor authentication
+       may not perform this action.
+```
+
+这是 npm 的**安全设计**，不是权限不够：绕过 2FA 的凭证不该有删东西的能力。
+所以 unpublish / `npm token revoke` / `npm deprecate` 全部只能用**网页 + 2FA** 做。
+
+### 3.6 本地 token 配置（用户级）
+
+```ini
+# ~/.npmrc
+registry=https://registry.npmjs.org/
+//registry.npmjs.org/:_authToken=npm_…
+```
+
+包名不写进 `.npmrc`，所以任何 `npm publish` 都能用，不用每次带 `--userconfig`。
+验证方式是**不带任何参数**跑 `npm whoami`，回用户名才算真的生效。
+
+> ⚠️ **别用 PowerShell 的 `Get-Content` / `ConvertFrom-Json` 处理 registry 返回的包文档。**
+> `dsh-rampart` 的 `readme` 字段有 80 KB 中文，`ConvertFrom-Json` 会抛
+> `ArgumentException`，而 `Set-Content` 写回时还会把 UTF-8 弄坏 —— 本次就把
+> `PUBLISHING.md` 写成了 28 字节。要么用 Node 的 `readFileSync(p,'utf8')` +
+> `writeFileSync(p,t,'utf8')`，要么用 `edit` 工具做定点替换。
 
 ---
 

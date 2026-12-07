@@ -391,7 +391,7 @@ ratePerSec = grade === 'normal' ? 不限 : grade === 'warn' ? 2 : 0   // 0 = 只
 | M2 | 门禁改造：并发闸、令牌桶、保命集合、矛盾自检、逃逸文件 | `lib/guardian.js`、`lib/pressure.js` | ✅ |
 | M3 | CPU 护栏：整树采样、`cpuGradeOf`、合成等级、并发/速率窄化 | `lib/guardian.js`、`lib/pressure.js`、`lib/tree-stats.js` | ✅ |
 | M4 | 硬顶：`rampartd` 守夜进程、`lib/hardcap.js`、状态文件、`verify-hardcap.mjs` | `scripts/rampartd.mjs`、`lib/hardcap.js`、`test/hardcap.test.mjs` | ✅ （面板上的 `POST /api/hardcap` 未做，刻意只用 CLI） |
-| M5 | 验收与文档：GWT、bench、soak、README 更新 | `test/`、`scripts/`、`README.md` | ✅ 228 单测 + 7 个真机验收 + soak 全 PASS |
+| M5 | 验收与文档：GWT、bench、soak、README 更新 | `test/`、`scripts/`、`README.md` | ✅ 241 单测 + 7 个真机验收 + soak 全 PASS |
 
 ---
 
