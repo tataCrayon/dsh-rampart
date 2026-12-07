@@ -87,12 +87,12 @@
 dsh plugin --profile web add dsh-rampart
 ```
 
-已发布到 npm，`npm view dsh-rampart version` → `0.4.0`（2026-12-05）。
+已发布到 npm，`npm view dsh-rampart version` → `0.4.1`（2026-12-07）。
 
 **不想走 npm**（或装内网隔离的机器）可以用 GitHub Release 的 tarball，装的是同一份东西：
 
 ```powershell
-dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.4.0/dsh-rampart.tgz
+dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.4.1/dsh-rampart.tgz
 ```
 
 > **别用 `add github:tataCrayon/dsh-rampart`。** npm 会把它解析成
