@@ -94,13 +94,13 @@ DSH 窗口点不动，最后要么白屏、要么 `FATAL ERROR` 退出。你丢�
 dsh plugin --profile web add dsh-rampart
 ```
 
-已发布到 npm，`npm view dsh-rampart version` → `0.4.1`。
+已发布到 npm，`npm view dsh-rampart version` → `0.4.2`。
 
 **不想走 npm**（或内网隔离的机器）可以用 GitHub Release 的 tarball，装的是同一份东西
 （`shasum` 与 registry 上的 `dist.shasum` 逐位一致）：
 
 ```powershell
-dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.4.1/dsh-rampart.tgz
+dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.4.2/dsh-rampart.tgz
 ```
 
 > **别用 `add github:tataCrayon/dsh-rampart`。** npm 会把它解析成 `ssh://git@github.com/...`，
@@ -112,7 +112,8 @@ dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/
 <details>
 <summary><b>刚发的新版装到旧版？（pnpm 的 24 小时冷却期，点开）</b></summary>
 
-**现象**：`npm view` 说 `0.4.1`，但 `dsh plugin add dsh-rampart` 装进去的是 `0.4.0`。
+**现象**：`npm view dsh-rampart version` 说 `0.4.2`，但 `dsh plugin add dsh-rampart`
+装进去的是 `0.4.1`（或者更早）。
 
 **这不是插件的问题，也不是 registry 没更新。** 是 pnpm 的供应链保护 `minimumReleaseAge`：
 默认 1440 分钟（24 小时），刚发布的版本先不进候选集，给撤回 / 投毒留一个观察窗。
@@ -122,7 +123,7 @@ dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/
 
 ```powershell
 # A. 钉死版本号（最直接，不动任何全局设置）
-dsh plugin --profile web add dsh-rampart@0.4.1
+dsh plugin --profile web add dsh-rampart@0.4.2
 ```
 
 ```yaml
@@ -140,8 +141,8 @@ minimumReleaseAgeExclude:
 minimumReleaseAge: 0
 ```
 
-**或者什么都不做，等满 24 小时** —— 冷却期按包的 `time` 字段算，`0.4.1` 在 2026-12-08 18:02
-（北京时间）之后自动可装。
+**或者什么都不做，等满 24 小时** —— 冷却期按包的 `time` 字段算，从该版本发布那一刻起
+24 小时后自动可装（`npm view dsh-rampart time.<版本>` 查发布时刻）。
 
 想在不装任何东西的前提下自查，用 `pnpm install --lockfile-only` 后看 `pnpm-lock.yaml` 里的
 `version:` 那一行。注意 `pnpm add --dry-run` 不存在（打印 usage 后 exit 2），

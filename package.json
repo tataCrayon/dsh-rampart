@@ -1,6 +1,6 @@
 {
   "name": "dsh-rampart",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Fixes the failure mode where DeepSeek Harness fans out heavy tools until the machine and the session both die: its concurrency is a fixed number with no idea how much memory or CPU is left, so it fans out hardest when the machine is tightest. Say 'DSH may use at most 8 GB / 60% CPU' and this guard narrows concurrency, throttles the rate, and refuses the next batch of heavy calls while headroom is short. Lifeline tools (read/write/reporting) are always allowed, so under pressure the model can still wrap up instead of being silenced by its own guard. A readout beside the composer shows who really ate the machine, including how much DSH itself is using. Optional uncatchable-proof hard cap (Job Object memory/CPU) via the launcher or rampartd.",
   "type": "module",
   "main": "lib/index.js",
