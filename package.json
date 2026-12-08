@@ -113,6 +113,8 @@
     "bench": "node scripts/bench.mjs",
     "soak": "node --expose-gc scripts/soak.mjs",
     "preview": "node scripts/preview-panel.mjs",
+    "shot:pill": "node scripts/shot-live-pill.mjs",
+    "check:docs": "node scripts/check-doc-links.mjs",
     "launch": "node scripts/launch.mjs",
     "publish:token": "node scripts/publish-with-token.mjs",
     "prepublishOnly": "npm run build:client && npm test && npm run soak",
