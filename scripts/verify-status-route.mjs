@@ -8,7 +8,9 @@
  *   2. 有数：整机内存、整树提交、CPU、堆用量都不是占位 0
  *   3. 认门：不可信的请求被 403 挡住，可信的放行
  *
- * 第 3 点用「注入一个会拒绝的 requestRejection」来验，而不是靠读代码判断。
+ * 第 3 点用「注入一个会拒绝的旧版 requestRejection / 一个不匹配的 0.3 peer」来验，
+ * 而不是靠读代码判断。0.3 的 401/403/503 路由准入由 WebServer 做，trustOf 只认
+ * handler 拿到的 peer，不再自己调已删除的 requestRejection。
  */
 
 import assert from 'node:assert/strict'
@@ -146,11 +148,21 @@ const remoteReq = { socket: { remoteAddress: '10.0.0.9' } }
 assert.deepEqual(trustOf({}, loopbackReq), { trusted: true, degraded: true }, '无 connection 时回环应放行且标记退化')
 assert.deepEqual(trustOf({}, remoteReq), { trusted: false, degraded: true }, '无 connection 时非回环应拒绝')
 
-// 有 connection 时以它的判定为准，且不标记退化
+// 0.3：WebServer 按 auth:'required' 准入后把 peer 传给 handler；有 peer 即可信。
+const peer = { id: 'peer-1', principal: { kind: 'owner' } }
+assert.deepEqual(trustOf({}, loopbackReq, peer), { trusted: true, degraded: false }, '0.3 有 peer 时直接可信')
+// 0.3 的 connection 只有 admit，没有旧 requestRejection；handler 却没拿到 peer → 不能回退放行
+const modern = {
+  get: (name) => (name === 'connection' ? { admit: () => ({ peer }) } : undefined),
+}
+assert.deepEqual(trustOf(modern, loopbackReq), { trusted: false, degraded: false }, '0.3 无 peer 不得回退到回环放行')
+assert.deepEqual(trustOf(modern, remoteReq), { trusted: false, degraded: false }, '0.3 无 peer 的非回环也拒绝')
+
+// 0.2：有 connection 时以它的判定为准，且不标记退化
 const official = {
   connection: { requestRejection: (req) => (req === loopbackReq ? undefined : { code: 'origin' }) },
 }
-assert.deepEqual(trustOf(official, loopbackReq), { trusted: true, degraded: false }, '官方判定放行时不标记退化')
-assert.deepEqual(trustOf(official, remoteReq), { trusted: false, degraded: false }, '官方判定拒绝时不可放行')
+assert.deepEqual(trustOf(official, loopbackReq), { trusted: true, degraded: false }, '0.2 官方判定放行时不标记退化')
+assert.deepEqual(trustOf(official, remoteReq), { trusted: false, degraded: false }, '0.2 官方判定拒绝时不可放行')
 
 console.log('\n结果：PASS — 读数路由的形状、真实读数、信任门禁三条都成立')

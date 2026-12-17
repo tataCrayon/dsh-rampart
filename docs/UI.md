@@ -144,8 +144,11 @@
 ```
 
 - **不经过模型**，不花 token，不刷对话。
-- 路由用 `ctx.connection.requestRejection(req)` 做信任判定（和 `dsh-better-sidebar` 同一道围栏），
-  **不是**自己发明鉴权。没有 `connection` 服务时退化为「只允许本机回环」并写一条 warn。
+- 0.3 起路由显式声明 `auth: 'required'`，由 DSH WebServer 先做 Host/Origin 与凭据准入，
+  再把认证通过的 `peer` 传给 handler；`trustOf` 有 `peer` 即可信，不再调用 0.3 已删除的
+  `ctx.connection.requestRejection(req)`。0.2 仍走旧版的 `requestRejection`。
+  两者都没有（既无 peer 也无 connection）才退化为「只允许本机回环」并写一条 warn；
+  0.3 的 connection 只有 `admit`、handler 却没收到的情形一律拒绝，不回退回环放行。
 - 请求 URL 必须是**页面同源的相对路径**：桌面 shell 的页面是 `dsh-app://app/`，
   `protocol.handle` 会把非静态路径同源转发到宿主；用宿主真实地址（`__DSH_TRANSPORT__.streamBaseUrl`）
   会跨源，而插件路由不发 CORS 头 → `Failed to fetch`。

@@ -17,6 +17,7 @@
 | 手拼 `/plugins/??<id>/client.js` 拿到 404 | 连内置包也 404 | 该路由只认识**已组合好的批次 URL**：`bundleResource` 用完整的 `pathname+search` 去 `responses` / `batchResponses` 查表。要从首页 HTML 里取真实 combo URL |
 | 客户端 `fetch` 报 `Failed to fetch` | 宿主路由明明在，浏览器就是打不通 | 桌面 shell 的页面是 `dsh-app://app/`。用宿主真实地址（`streamBaseUrl`）就是跨源，而插件路由不发 CORS 头。必须用**页面同源的相对路径** |
 | 路由返回 400 而不是 404/403 | 看起来像路径写错 | 在 `trustOf` 里直接写 `ctx.connection` —— cordis 里**访问未声明服务的属性本身会抛**，被 webserver 统一转成 400。要用 `ctx.get('connection')` 并包在 try 里 |
+| 升到 0.3 后底栏读数条消失、`/stats` 拿不到数 | 路由明明在，但请求被 401 挡住；或者 handler 降级成回环判定后放过不该放的请求 | 0.3 删除了 `connection.requestRejection`，路由准入改为 `webServer.register` 的 `auth: 'required'` + handler 第三参 `peer`。插件的 `trustOf` 必须认 `peer`、路由必须显式写 `auth: 'required'`；没有 `peer` 时不能回退回环放行。0.2 保留旧 `requestRejection` 分支 |
 | 改了插件的 `lib/*.js` 却像没生效 | HMR 没反应 | HMR 只监视 profile 的 `cordis.patch.yml` / `package.json`。改插件代码后要 touch 一下 patch 才会重新 `import` |
 | 插件「装好了」但一行都没跑 | `/rampart/api/stats` 404、`resource_guard` 工具不存在、patch 里那段 config 被静默忽略 | `dependencies` 只让包能被 import；**真正决定它进不进组合的是 `dsh.profile.bundles`**。少那一项时没有任何报错，只在 Config 目录里少一行 —— 所以装完必须验 `/stats` |
 | Job CPU 限速「设置失败」 | `SetInformationJobObject` 返回 0，错误码 `ERROR_BAD_LENGTH(24)` | 信息类写成了 **10**（那是 `JobObjectJobSetInformation`）；CPU 限速是 **15**。这个错误码看起来像「结构体长度错」，其实是类号错 —— 当时把长度从 1 扫到 48 才发现 |

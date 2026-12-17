@@ -314,16 +314,16 @@ try {
     `DELETE /reserve 回落到基线（${resetBody.reserveMb} MB）`,
   )
 
-  // 7) 围栏：不带 cookie 必须 403，而不是 404 —— 404 说明路由根本没挂
+  // 7) 围栏：不带 cookie 必须被 WebServer 的 auth:'required' 挡住（401/403），而不是 404/200
   const fenced = await fetch(`${base}/rampart/api/stats`)
-  check(fenced.status === 403, `不带 cookie → ${fenced.status}（应当 403，围栏生效而不是路由缺失）`)
+  check([401, 403].includes(fenced.status), `不带 cookie → ${fenced.status}（应当 401/403，准入生效而不是路由缺失）`)
 
   const fencedWrite = await fetch(`${base}/rampart/api/reserve`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ reserveMemoryMb: 1 }),
   })
-  check(fencedWrite.status === 403, `不带 cookie 改预占 → ${fencedWrite.status}（应当 403）`)
+  check([401, 403].includes(fencedWrite.status), `不带 cookie 改预占 → ${fencedWrite.status}（应当 401/403）`)
 } finally {
   spawn('cmd', ['/c', `taskkill /T /F /PID ${child.pid}`], { stdio: 'ignore' })
   await new Promise((r) => setTimeout(r, 2500))
