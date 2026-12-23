@@ -51,7 +51,7 @@ function mb(bytes) {
   return +(bytes / 1048576).toFixed(1)
 }
 
-// ── 1) 热路径泄漏：5000 次 tick + 2000 次 gate ──────────────────────────
+// ── 1) 热路径泄漏：5000 次 tick + 重活 gate + 2000 次轻活 gate ─────────────
 {
   const guardian = new ResourceGuardian({ config })
   await guardian.init()
@@ -59,6 +59,13 @@ function mb(bytes) {
   const before = process.memoryUsage()
 
   for (let i = 0; i < 5000; i += 1) guardian.tick()
+  // 0.5.0 起轻活不采样（连 tick 都省了）：这里用重活验证 gate 会真推进采样，
+  // 再验证保命工具短路不采样 —— 这是现在有意的行为，旧断言按 0.4.x 的写法会误报。
+  for (let i = 0; i < 20; i += 1) {
+    const d = await guardian.gate('pwsh')
+    if (d.action === 'allow') guardian.releaseSlot()
+  }
+  const afterHeavy = guardian.state().samples
   for (let i = 0; i < 2000; i += 1) await guardian.gate('read')
 
   global.gc?.()
@@ -68,7 +75,8 @@ function mb(bytes) {
   console.log(`  7000 次调用后：heapUsed ${mb(before.heapUsed)} → ${mb(after.heapUsed)} MB（Δ ${mb(heapDelta)}），RSS Δ ${mb(rssDelta)} MB`)
   // 阈值放宽到 8 MB：GC 时机不可控，但真有泄漏时 7000 次会是几十 MB 级
   check(Math.abs(heapDelta) < 8 * 1048576, `热路径无明显泄漏（heap Δ ${mb(heapDelta)} MB < 8 MB）`)
-  check(guardian.state().samples === 7000, `采样计数准确（${guardian.state().samples}）`)
+  check(afterHeavy === 5020, `重活 gate 推进采样（5020，实际 ${afterHeavy}）`)
+  check(guardian.state().samples === afterHeavy, `轻活/保命工具不额外采样（${guardian.state().samples}）`)
 }
 
 // ── 2) 树采样泄漏：100 次 enumerate（每次遍历全部进程） ─────────────────
@@ -123,8 +131,14 @@ function mb(bytes) {
   const names = Array.from({ length: 200 }, (_, i) => (i % 2 === 0 ? 'read' : 'grep'))
   const results = await Promise.all(names.map((name) => guardian.gate(name)))
   check(results.every((r) => r.action === 'allow'), '200 个并发门禁全部放行（normal 等级）')
-  check(guardian.state().samples === 200, `并发下采样计数无丢失（${guardian.state().samples}）`)
+  check(guardian.state().samples === 0, `轻活并发不推进采样（${guardian.state().samples}）`)
   check(guardian.deniedCalls === 0, `并发下没有误拦（denied=${guardian.deniedCalls}）`)
+  // 重活并发才计入采样；并发下不能丢计数。200 次 gate 全放行后立即释放名额。
+  for (let i = 0; i < 20; i += 1) {
+    const d = await guardian.gate('pwsh')
+    if (d.action === 'allow') guardian.releaseSlot()
+  }
+  check(guardian.state().samples === 20, `重活并发采样计数准确（${guardian.state().samples}）`)
 }
 
 // ── 4) 迟滞状态机：临界抖动不能漏成随机放行 ─────────────────────────────
