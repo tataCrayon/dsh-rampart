@@ -24,7 +24,8 @@ test('空配置补出完整默认值', () => {
   assert.ok(result.value, JSON.stringify(result.issues))
   assert.equal(result.value.enabled, true)
   assert.equal(result.value.warnFreeMemoryMb, DEFAULTS.warnFreeMemoryMb)
-  assert.equal(result.value.criticalFreeMemoryMb, DEFAULTS.criticalFreeMemoryMb)
+  assert.equal(result.value.heavyMinFreeMb, DEFAULTS.heavyMinFreeMb)
+  assert.equal(result.value.budgetMode, 'enforce', '0.5.0 默认启用预算/并发主机制')
   assert.equal(result.value.priority, 'on-pressure')
   assert.deepEqual(result.value.heavyTools, [...DEFAULTS.heavyTools])
 })
@@ -39,11 +40,11 @@ test('非对象输入被拒绝', () => {
   assert.ok(check([1, 2]).issues)
 })
 
-test('阈值写反时拒绝加载（critical 不应高于 warn）', () => {
+test('阈值写反时拒绝加载（停手线不应高于 warn）', () => {
   const result = check({ warnFreeMemoryMb: 500, criticalFreeMemoryMb: 1000 })
   assert.ok(result.issues, '必须报错而不是静默接受')
-  assert.match(result.issues[0].message, /critical/)
-  assert.deepEqual(result.issues[0].path, ['criticalFreeMemoryMb'])
+  assert.match(result.issues[0].message, /heavyMinFreeMb/)
+  assert.deepEqual(result.issues[0].path, ['heavyMinFreeMb'])
 })
 
 test('提交量阈值写反时也拒绝', () => {
@@ -98,12 +99,27 @@ test('DEFAULTS 是冻结的副本，改它不会污染后续校验', () => {
   assert.equal(check({}).value.priority, 'on-pressure')
 })
 
-test('预占额度默认 1024 MB，0 表示关闭，负数被拒', () => {
-  assert.equal(check({}).value.reserveMemoryMb, 1024)
-  assert.equal(check({ reserveMemoryMb: 0 }).value.reserveMemoryMb, 0, '0 是「关闭」，必须被接受')
-  assert.equal(check({ reserveMemoryMb: 4096 }).value.reserveMemoryMb, 4096)
-  assert.ok(check({ reserveMemoryMb: -1 }).issues, '负数没有意义，应当拒绝')
-  assert.ok(check({ reserveMemoryMb: '1024' }).issues, '字符串不做隐式强转（与其它数值字段一致）')
+test('重活停手线默认 1800 MB，0 表示关闭物理线，负数被拒', () => {
+  assert.equal(check({}).value.heavyMinFreeMb, 1800)
+  assert.equal(check({ heavyMinFreeMb: 0 }).value.heavyMinFreeMb, 0)
+  assert.equal(check({ heavyMinFreeMb: 2000 }).value.heavyMinFreeMb, 2000)
+  assert.ok(check({ heavyMinFreeMb: 4096 }).issues, '停手线不能高于 warn 默认 2048')
+  assert.ok(check({ heavyMinFreeMb: -1 }).issues)
+  assert.ok(check({ heavyMinFreeMb: '1024' }).issues)
+})
+
+test('旧字段迁移：max(critical, reserve) 成为唯一停手线；新字段显式优先', () => {
+  assert.equal(check({ criticalFreeMemoryMb: 1800, reserveMemoryMb: 1024 }).value.heavyMinFreeMb, 1800)
+  assert.equal(check({ criticalFreeMemoryMb: 1024, reserveMemoryMb: 2600, warnFreeMemoryMb: 3000 }).value.heavyMinFreeMb, 2600)
+  assert.equal(check({ criticalFreeMemoryMb: 1800, reserveMemoryMb: 2600, heavyMinFreeMb: 1200, warnFreeMemoryMb: 3000 }).value.heavyMinFreeMb, 1200)
+  assert.equal(check({ reserveMemoryMb: 0 }).value.heavyMinFreeMb, 1024, '只写旧字段时用旧默认 critical')
+})
+
+test('默认重活名单不包含 web_fetch / web_search（网络工具不跟本地重活一起停）', () => {
+  const tools = check({}).value.heavyTools
+  assert.ok(!tools.includes('web_fetch'))
+  assert.ok(!tools.includes('web_search'))
+  assert.ok(tools.includes('pwsh'))
 })
 
 test('硬顶配置默认全关，且新装的用户不会被它影响', () => {

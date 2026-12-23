@@ -5,7 +5,7 @@
   <a href="https://www.npmjs.com/package/dsh-rampart"><img alt="npm version" src="https://img.shields.io/npm/v/dsh-rampart" /></a>
   <a href="https://www.npmjs.com/package/dsh-rampart"><img alt="npm downloads" src="https://img.shields.io/npm/dm/dsh-rampart" /></a>
   <a href="https://opensource.org/licenses/MIT"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-yellow.svg" /></a>
-  <img alt="Supported DSH versions: 0.2.1-rc.1+ (below 0.4.0)" src="https://img.shields.io/badge/DSH-0.2.1--rc.1%2B%20%3C0.4.0-4d6bfe" />
+  <img alt="Supported DSH versions: 0.2.1-rc.1+" src="https://img.shields.io/badge/DSH-%3E%3D0.2.1--rc.1-4d6bfe" />
   <img alt="Windows" src="https://img.shields.io/badge/platform-Windows-0078d4" />
 </div>
 
@@ -21,7 +21,7 @@ dsh plugin --profile web add dsh-rampart
 ```
 
 <div align="center">
-  <img src="https://raw.githubusercontent.com/tataCrayon/dsh-rampart/master/docs/screenshots/panel-light.png" alt="底栏读数条与展开的面板，整机内存按 DSH / 其他已用 / 预占 / 空闲分段" width="560">
+  <img src="https://raw.githubusercontent.com/tataCrayon/dsh-rampart/master/docs/screenshots/panel-light.png" alt="底栏读数条与展开的面板，整机内存按 DSH / 其他已用 / 空闲分段" width="560">
   <br />
   <sub>这是真 web 实例里截的，脚本在 <code>scripts/shot-live-pill.mjs</code></sub>
 </div>
@@ -46,7 +46,7 @@ dsh plugin --profile web add dsh-rampart
 
 | 资源 | 采什么 | 默认阈值 | 越线做什么 |
 |---|---|---|---|
-| 可用物理内存 | `GlobalMemoryStatusEx` 的 `ullAvailPhys` | `warnFreeMemoryMb` / `criticalFreeMemoryMb` 分级；重活另扣一条 `reserveMemoryMb` 预占线，默认 1024 MB | 拦重活、收窄并发、降优先级 |
+| 可用物理内存 | `GlobalMemoryStatusEx` 的 `ullAvailPhys` | `warnFreeMemoryMb`（2048）分级；`heavyMinFreeMb`（1800）是**重活停手线**：真实可用 ≤ 它时暂停重活 | 拦重活、收窄并发、降优先级 |
 | 可用提交内存 | `ullAvailPageFile` | `warnCommitMb` / `criticalCommitMb` | 同上，专门兜住「物理内存看着够、提交已经满了」 |
 | DSH 整树 CPU | `GetSystemTimes` 差分，按整机百分比 | `cpuWarnPercent` 70、`cpuCriticalPercent` 85 | 收窄并发、限速 |
 
@@ -64,7 +64,7 @@ DSH 的并发上限是两个常量（`maxParallelToolCalls` 默认 10、`maxActi
 插件每隔 `sampleIntervalMs` 采一次数据，算出此刻还能放几条重活
 
 ```
-可用条数 = min(maxConcurrency, (可用内存 - 预占线) ÷ heavyCostMb, CPU 允许条数)
+可用条数 = min(maxConcurrency, max(minConcurrency, (DSH 内存预算余量 - headroomFloorMb) ÷ heavyCostMb), CPU 允许条数)
 ```
 
 算出来是 0 就不再放新重活，是 2 就只放 2 条。已经在跑的不管，也不会去抢占。
@@ -76,13 +76,13 @@ DSH 的并发上限是两个常量（`maxParallelToolCalls` 默认 10、`maxActi
 
 ### 越线之前就开始降，不等崩
 
-等级由三条线取最差合成，内存、CPU、趋势，任一条够了就升级。
+等级分两层：**资源等级** = 内存 / CPU 取最差（决定并发与拒绝）；**风险等级** = 资源等级再并入趋势，只用于优先级让位和读数提示。趋势单独变快不等于资源见底，不会单独拒绝重活。
 
 | 等级 | 触发 | 并发 | 速率 | 其他 |
 |---|---|---|---|---|
 | `normal` | 余量充足 | 满额 `maxConcurrency` | 不限 | 正常优先级 |
 | `warn` | 整机 CPU 到 `cpuWarnPercent`（默认 70），或 DSH 自己吃掉 CPU 预算的八成 | CPU 渐紧时收到一半 | `warnRatePerSec`，默认每秒 2 条 | 进程降到 `BELOW_NORMAL`，每次调用加 400 ms |
-| `critical` | 越过阈值，或趋势预判掉得飞快 | 0，新重活全部拒绝 | 0，只留保命集合 | 不加延迟，直接拒 |
+| `critical` | 内存 / CPU 越过临界阈值 | 0，新重活全部拒绝 | 0，只留保命集合 | 不加延迟，直接拒 |
 
 取最差而不是加权，因为这三条各自都足以把机器搞死。内存还剩 4 GB 但 CPU 已经 95%，
 此刻再起 8 个 node 就是压垮它；内存掉得飞快但绝对值还没越线，此刻放行重活等于等它撞墙。
@@ -94,7 +94,7 @@ CPU 被打满是慢，内存被打满是死，两者的代价差一个数量级�
 并发度永远不超限，加起来照样能把磁盘和 CPU 磨穿。触到速率线的那一条被拒，拒绝里带上还要等多少毫秒，
 模型照着等就能重试，不会一直撞墙。
 
-趋势预判是单独的一条。绝对值还没越线，但可用内存下降得够快，就当作已经越线。
+趋势预判是单独的一条风险信号。绝对值还没越线、但可用内存或 DSH 整树提交量下降得够快时，它会把风险等级抬到 warn/critical 并让优先级让位；**它不单独拒绝或排队重活**，拒绝仍看资源等级与预算/并发。
 现场证据是一次 `read_image` 让 prompt 涨了 589,542 tokens，对应内存在同一秒内就抬上去了，
 而等级判定的迟滞要连续 3 次采样，5 秒一轮就是 10 到 15 秒。增长早就完成，护栏才刚确认越线。
 
@@ -152,13 +152,13 @@ Windows 的内存硬顶撞上时没有可捕获的异常，Node 只吐一句 `FA
 dsh plugin --profile web add dsh-rampart
 ```
 
-已发布到 npm，`npm view dsh-rampart version` → `0.4.3`。
+已发布到 npm，`npm view dsh-rampart version` → `0.5.0`。
 
 **不想走 npm**（或内网隔离的机器）可以用 GitHub Release 的 tarball，装的是同一份东西
 （`shasum` 与 registry 上的 `dist.shasum` 逐位一致）：
 
 ```powershell
-dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.4.3/dsh-rampart.tgz
+dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.5.0/dsh-rampart.tgz
 ```
 
 > **别用 `add github:tataCrayon/dsh-rampart`。** npm 会把它解析成 `ssh://git@github.com/...`，
@@ -170,18 +170,18 @@ dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/
 <details>
 <summary><b>刚发的新版装到旧版？（pnpm 的 24 小时冷却期，点开）</b></summary>
 
-**现象**：`npm view dsh-rampart version` 说 `0.4.3`，但 `dsh plugin add dsh-rampart`
-装进去的是 `0.4.1`（或者更早）。
+**现象**：`npm view dsh-rampart version` 说 `0.5.0`，但 `dsh plugin add dsh-rampart`
+装进去的是 `0.4.3`（或者更早）。
 
 **这不是插件的问题，也不是 registry 没更新。** 是 pnpm 的供应链保护 `minimumReleaseAge`。
 默认 1440 分钟（24 小时），刚发布的版本先不进候选集，给撤回和投毒留一个观察窗。
 `npm install` 没有这个逻辑，所以同一个包在两种包管理器下行为不同。
 
-它拦的是**解析**，不只是「挑 latest」，所以 `^0.4.0` 范围重装也会停在旧版。三个办法：
+它拦的是**解析**，不只是「挑 latest」，所以 `^0.5.0` 范围重装也会停在旧版。三个办法：
 
 ```powershell
 # A. 钉死版本号（最直接，不动任何全局设置）
-dsh plugin --profile web add dsh-rampart@0.4.3
+dsh plugin --profile web add dsh-rampart@0.5.0
 ```
 
 ```yaml
@@ -214,14 +214,14 @@ minimumReleaseAge: 0
 
 ## 快速开始
 
-默认配置就能用（`budgetMode: off`，等于 0.3.x 的水位线行为）。想真的设上限，改 profile 的
+默认配置就能用：`budgetMode` 默认是 `enforce`，预算 / 并发 / 速率是主机制，停手线是最后兜底。想显式调整，改 profile 的
 `cordis.patch.yml`：
 
 ```yaml
 - id: rampart
   name: 'dsh-rampart'
   config:
-    budgetMode: enforce          # off（默认，只看水位线）/ observe（只算不拦）/ enforce
+    budgetMode: enforce          # 默认；observe（只算不拦）/ off（只看停手线）为降级档
     dshMemoryCapMb: 8192         # DSH 最多吃 8 GB，填 0 表示按系统余量推导
     dshCpuPercent: 60            # DSH 最多占整机 60% CPU，填 0 表示不按自己占比判定
 ```
@@ -240,7 +240,7 @@ minimumReleaseAge: 0
 
 | 层 | 干什么 | 在哪 | 默认 |
 |---|---|---|---|
-| **插件**（软，可纠正） | 采样可用内存和整树 CPU，分 normal / warn / critical，降优先级、拦重活、按预算收窄并发与速率、给模型读数据 | `lib/` | `budgetMode: off` |
+| **插件**（软，可纠正） | 采样可用内存和整树 CPU，分 normal / warn / critical，降优先级、拦重活、按预算收窄并发与速率、给模型读数据 | `lib/` | `budgetMode: enforce` |
 | **启动壳**（硬，启动时施加） | 给整棵 Electron 进程树套 Job Object 内存硬顶，撞上就被内核拒绝 | `scripts/launch.mjs` | 不用就不生效 |
 | **`rampartd`**（硬，可事后附加） | 给已经在跑的整树附加内存和 CPU 硬顶，句柄一关即撤，不杀 DSH | `scripts/rampartd.mjs` | 关 |
 
@@ -268,7 +268,7 @@ minimumReleaseAge: 0
    CPU 被打满是慢，内存被打满是死，两个代价不一样。
 6. **不是安全边界。** 不防恶意进程，也不防 DSH 之外的软件吃内存。
 
-剩下的 5 条（读数延迟有多大、「释放内存」到底释放了什么、`reserveMemoryMb` 为什么不是真占内存）
+剩下的 5 条（读数延迟有多大、「释放内存」到底释放了什么、`heavyMinFreeMb` 为什么不是占用的内存）
 见 [`docs/LIMITS.md`](https://github.com/tataCrayon/dsh-rampart/blob/master/docs/LIMITS.md)。
 
 ---
@@ -299,8 +299,9 @@ npm run soak      # 泄漏与并发浸泡
 
 ## 重活名单
 
-默认名单是 `pwsh / bash / shell / workflow / subagent / subagent_fork / send_message / web_fetch / web_search / job_*`，
-判断标准是会不会拉子进程或扇出并发。如果你的常用流程里有某个被误伤，在 patch 里覆盖：
+默认名单是 `pwsh / bash / shell / workflow / subagent / subagent_fork / send_message / job_*`，
+判断标准是会不会拉本地子进程或扇出并发。`web_fetch` / `web_search` 默认**不算**重活（网络工具不跟 `pwsh` 一起停）；
+`job_*` 里的只读查询在 0.5.0 仍是既定模式，可按需覆盖。如果你的常用流程里有某个被误伤，在 patch 里覆盖：
 
 ```yaml
 - id: rampart
@@ -335,7 +336,7 @@ npm run soak      # 泄漏与并发浸泡
 
 - **Windows**。依赖 Win32 的 `GlobalMemoryStatusEx` / Job Object / `GetSystemTimes`，
   非 Windows 平台会退化为纯观测模式，`win32: false` 如实报告。
-- Node **>= 20**，DSH **>= 0.2.1-rc.1、< 0.4.0**（含 `0.3.0-rc.3`）。
+- Node **>= 20**，DSH **>= 0.2.1-rc.1**（只设下界，不设上限；0.3、0.4 及更新版本都应能装）。
 
 ---
 

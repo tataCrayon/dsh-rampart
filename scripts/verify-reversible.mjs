@@ -38,7 +38,7 @@ const guardian = new ResourceGuardian({
   config: {
     enabled: true,
     warnFreeMemoryMb: 2048,
-    criticalFreeMemoryMb: 1024,
+    heavyMinFreeMb: 1024,
     warnCommitMb: 3072,
     criticalCommitMb: 1536,
     escalateSamples: 2,
@@ -99,7 +99,7 @@ const dynamic = new ResourceGuardian({
   config: {
     enabled: true,
     warnFreeMemoryMb: 2048,
-    criticalFreeMemoryMb: 1024,
+    heavyMinFreeMb: 1024,
     warnCommitMb: 3072,
     criticalCommitMb: 1536,
     escalateSamples: 1,

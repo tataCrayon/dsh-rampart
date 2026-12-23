@@ -23,10 +23,9 @@ function config(overrides = {}) {
   return {
     enabled: true,
     warnFreeMemoryMb: 2048,
-    criticalFreeMemoryMb: 1024,
+    heavyMinFreeMb: 1024,
     warnCommitMb: 3072,
     criticalCommitMb: 1536,
-    reserveMemoryMb: 0,
     escalateSamples: 1,
     recoverSamples: 1,
     sampleIntervalMs: 5000,
@@ -206,8 +205,9 @@ test('gate：normal 等级放行重活且不计数', async () => {
 
 test('gate：critical 等级拦重活并计数', async () => {
   const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 500, availCommitMb: 8192, loadPercent: 98 } })
-  const guardian = new ResourceGuardian({ config: config(), env: {} })
+  const guardian = new ResourceGuardian({ config: config({ escalateSamples: 2 }), env: {} })
   guardian.win32 = win32
+  await guardian.gate('pwsh')
   const decision = await guardian.gate('pwsh')
   assert.equal(decision.action, 'deny')
   assert.equal(guardian.state().deniedCalls, 1)
@@ -232,8 +232,9 @@ test('gate：enabled=false 时完全不拦，且不采样', async () => {
 
 test('gate：warn 等级按 warnDelayMs 等待后放行', async () => {
   const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 1500, availCommitMb: 8192, loadPercent: 95 } })
-  const guardian = new ResourceGuardian({ config: config({ warnDelayMs: 30 }), env: {} })
+  const guardian = new ResourceGuardian({ config: config({ warnDelayMs: 30, escalateSamples: 2 }), env: {} })
   guardian.win32 = win32
+  await guardian.gate('pwsh')
   const started = Date.now()
   const decision = await guardian.gate('pwsh')
   const elapsed = Date.now() - started
@@ -244,8 +245,9 @@ test('gate：warn 等级按 warnDelayMs 等待后放行', async () => {
 
 test('gate：降速等待可被 signal 取消', async () => {
   const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 1500, availCommitMb: 8192, loadPercent: 95 } })
-  const guardian = new ResourceGuardian({ config: config({ warnDelayMs: 5000 }), env: {} })
+  const guardian = new ResourceGuardian({ config: config({ warnDelayMs: 5000, escalateSamples: 2 }), env: {} })
   guardian.win32 = win32
+  await guardian.gate('pwsh')
   const controller = new AbortController()
   const pending = guardian.gate('pwsh', controller.signal)
   controller.abort(new Error('user cancelled'))
@@ -280,150 +282,176 @@ test('GradeTracker 与 Guardian 共用同一套迟滞参数', () => {
   assert.equal(tracker.recoverSamples, 5)
 })
 
-test('预占：重活线抬高只影响重活视角，整机等级与降优先级时机仍按真实读数', async () => {
-  // 可用 2600 MB、预占线 2300：原始读数在 normal（> warn 2048），重活线抬到 2300 后
-  // 2600 仍高于线 → 也不会被拦。这一条守的是「抬线 ≠ 假装机器更紧张」：
-  // 整机等级、降优先级时机都不许被预占带着走。
+test('停手线：超过线时重活等级与整机等级同源', async () => {
   const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2600, availCommitMb: 8192, loadPercent: 92 } })
-  const guardian = new ResourceGuardian({
-    config: config({ reserveMemoryMb: 2300, warnDelayMs: 0, priority: 'on-pressure' }),
-    env: {},
-  })
+  const guardian = new ResourceGuardian({ config: config({ heavyMinFreeMb: 2300, warnDelayMs: 0, priority: 'on-pressure' }), env: {} })
   guardian.win32 = win32
   await guardian.start()
-
-  assert.equal(guardian.state().grade, 'normal', '整机等级不该被预占抬高')
-  assert.equal(win32.state.priority, 0x20, '也就不会因为预占去降优先级')
-  assert.equal(guardian.state().heavyGrade, 'normal', '2600 > 线 2300，重活也不该紧张')
+  assert.equal(guardian.state().grade, 'normal')
+  assert.equal(guardian.state().heavyGrade, 'normal')
   assert.equal((await guardian.gate('pwsh')).action, 'allow')
 })
 
-test('预占：线画得比 critical 高时，重活 critical 提前到「原始读数还是 normal」的时候', async () => {
-  // 可用 2600、预占线 2600（> critical 1024 也 > warn 2048 之外仍 normal）。
-  // 空闲 2600 正好压线 → 重活视角 critical，而整机等级仍是 normal。
+test('停手线：可用物理 ≤ 线时进入 critical，拒绝重活并写清触发原因', async () => {
   const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2600, availCommitMb: 8192, loadPercent: 92 } })
-  const guardian = new ResourceGuardian({ config: config({ reserveMemoryMb: 2600 }), env: {} })
+  const guardian = new ResourceGuardian({ config: config({ heavyMinFreeMb: 2600 }), env: {} })
   guardian.win32 = win32
   await guardian.start()
-
-  assert.equal(guardian.state().grade, 'normal', '原始读数 2600 > warn 2048')
-  const decision = await guardian.gate('pwsh')
-  assert.equal(decision.action, 'deny', '空闲正好等于预占线 → 重活停')
-  assert.match(decision.reason, /预占线为 2600 MB/)
-})
-
-test('预占：轻工具不受重活线影响，照常放行', async () => {
-  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2500, availCommitMb: 8192, loadPercent: 94 } })
-  const guardian = new ResourceGuardian({ config: config({ reserveMemoryMb: 2600 }), env: {} })
-  guardian.win32 = win32
-  await guardian.start()
-  assert.equal((await guardian.gate('read')).action, 'allow')
-  assert.equal((await guardian.gate('write')).action, 'allow')
-})
-
-test('预占：两条迟滞链互不打断（后台 tick 与 gate 交替喂不同等级也能升级）', async () => {
-  // 这是最容易写错的地方：共用一个 tracker 时，后台每 5 秒喂一次原始等级、
-  // 每次 gate 再喂一次重活等级，两者的 pending 不同就会反复清零连击，
-  // 表现为「预占开着时 critical 永远不触发」。
-  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2600, availCommitMb: 8192, loadPercent: 94 } })
-  const guardian = new ResourceGuardian({
-    config: config({ reserveMemoryMb: 2600, escalateSamples: 3, recoverSamples: 3 }),
-    env: {},
-  })
-  guardian.win32 = win32
-  await guardian.start()
-
-  for (let round = 0; round < 3; round += 1) {
-    guardian.tick() // 原始读数正常（2600 > warn），喂的是「重活该升级」那一侧的连击
-    await guardian.gate('read')
-  }
-  const decision = await guardian.gate('pwsh')
-  assert.equal(decision.action, 'deny', '连续 3 次重活视角 critical 后必须拦住')
-})
-
-test('预占：reserveMemoryMb=0 时行为与未加该选项前完全一致', async () => {
-  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2000, availCommitMb: 8192, loadPercent: 94 } })
-  const guardian = new ResourceGuardian({ config: config({ reserveMemoryMb: 0 }), env: {} })
-  guardian.win32 = win32
-  await guardian.start()
-  assert.equal(guardian.state().grade, guardian.state().heavyGrade, '不开预占时两条链结果必须相同')
-  assert.equal(guardian.state().reserveMb, 0)
-  const shifted = guardian.state().heavySnapshot
-  assert.equal(shifted.availPhysMb, shifted.availPhysMbBeforeReserve)
-})
-
-test('setReserve：改了立刻生效，不等下一轮采样', async () => {
-  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2400, availCommitMb: 8192, loadPercent: 93 } })
-  const guardian = new ResourceGuardian({ config: config({ reserveMemoryMb: 256 }), env: {} })
-  guardian.win32 = win32
-  await guardian.start()
-  assert.equal(guardian.state().heavySnapshot.availPhysMb, 2144)
-
-  // 面板是 2 秒轮询的：只改字段、等下一轮 tick 才重算的话，用户点完什么都看不见。
-  const applied = guardian.setReserve(1500)
-  assert.equal(applied, 1500)
-  assert.equal(guardian.state().heavySnapshot.availPhysMb, 900, '必须当场重算')
-  assert.equal(guardian.state().reserveMb, 1500)
-  assert.equal(guardian.state().grade, 'normal', '整机等级仍按原始读数（2400 > warn 2048），不被预占抬高')
-  assert.equal(guardian.state().baseReserveMb, 256, '基线要留着，重置时回落用')
-})
-
-test('setReserve：预占超过当前空闲时，生效值被夹住并把上限报出来', async () => {
-  // 空闲 1.7 GB 想画 2 GB 的线：多出来的 0.3 GB 不存在。夹到空闲而不是照报 2 GB。
-  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 1700, availCommitMb: 8192, loadPercent: 95 } })
-  const guardian = new ResourceGuardian({ config: config({ reserveMemoryMb: 512 }), env: {} })
-  guardian.win32 = win32
-  await guardian.start()
-
-  guardian.setReserve(2048)
-  const state = guardian.state()
-  assert.equal(state.reserveCeilingMb, 1700, '上限就是当前空闲')
-  assert.equal(state.reserveMb, 1700, '生效值被夹到空闲')
-  assert.equal(state.reserveConfiguredMb, 2048, '填的值要留着，面板才能解释「为什么不是 2 GB」')
-  assert.equal(state.heavySnapshot.availPhysMb, 0, '夹到空闲后没有剩余')
-  assert.equal(guardian.reserveCeiling(8192), 1700, '固定天花板比空闲大时仍取空闲')
-})
-
-test('setReserve：非法输入夹到 0，不留下 NaN', async () => {
-  const win32 = fakeWin32()
-  const guardian = new ResourceGuardian({ config: config({ reserveMemoryMb: 1024 }), env: {} })
-  guardian.win32 = win32
-  await guardian.start()
-  assert.equal(guardian.setReserve(Number.NaN), 0)
-  assert.equal(guardian.state().reserveMb, 0)
-  assert.equal(guardian.setReserve(-5), 0)
-})
-
-test('setReserve：把线抬到当前空闲之上，重活立刻被拦下（不需要重启/重载）', async () => {
-  // 空闲 2600：线画到 2600 就是「现在就不许重活再吃」，而整机等级仍是 original normal。
-  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2600, availCommitMb: 8192, loadPercent: 92 } })
-  const guardian = new ResourceGuardian({
-    config: config({ reserveMemoryMb: 0, criticalFreeMemoryMb: 1024 }),
-    env: {},
-  })
-  guardian.win32 = win32
-  await guardian.start()
-  assert.equal((await guardian.gate('pwsh')).action, 'allow', '不预占时系统还够用')
-
-  guardian.setReserve(2600) // 线 = 当前空闲
   const decision = await guardian.gate('pwsh')
   assert.equal(decision.action, 'deny')
-  assert.match(decision.reason, /预占线为 2600 MB/)
+  assert.match(decision.reason, /重活停手线 2600 MB/)
+  assert.match(decision.reason, /物理可用 2600 MB ≤ 停手线 2600 MB/)
 })
 
-test('setReserve：重置回基线后，重活重新放行', async () => {
+test('停手线：轻工具和网络工具不受物理线影响，照常放行', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2500, availCommitMb: 8192, loadPercent: 94 } })
+  const guardian = new ResourceGuardian({ config: config({ heavyMinFreeMb: 2600 }), env: {} })
+  guardian.win32 = win32
+  await guardian.start()
+  for (const tool of ['read', 'write', 'web_fetch', 'web_search', 'resource_guard']) {
+    assert.equal((await guardian.gate(tool)).action, 'allow', `${tool} 不是本地重活，不该被停手线拦`)
+  }
+  assert.equal((await guardian.gate('pwsh')).action, 'deny')
+})
+
+test('停手线：连续 3 次越线才升级', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2600, availCommitMb: 8192, loadPercent: 94 } })
+  const cfg = config({ heavyMinFreeMb: 2600, escalateSamples: 3, recoverSamples: 3, warnDelayMs: 0 })
+  const guardian = new ResourceGuardian({ config: cfg, env: {} })
+  guardian.win32 = win32
+  await guardian.start()
+  assert.equal(guardian.samples, 1, 'start 会做一次初始采样')
+  assert.equal(guardian.state().grade, 'normal', 'after 1st sample')
+  guardian.tick()
+  assert.equal(guardian.state().grade, 'normal', 'after 2nd sample')
+  guardian.tick()
+  assert.equal(guardian.state().grade, 'critical', 'after 3rd sample')
+})
+
+test('停手线：0 表示关闭物理线，但提交阈值仍然生效', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 500, availCommitMb: 8192, loadPercent: 98 } })
+  const guardian = new ResourceGuardian({ config: config({ heavyMinFreeMb: 0 }), env: {} })
+  guardian.win32 = win32
+  await guardian.start()
+  assert.equal((await guardian.gate('pwsh')).action, 'allow')
+  win32.state.memory.availCommitMb = 800
+  assert.equal((await guardian.gate('pwsh')).action, 'deny', '提交低于 criticalCommitMb 时仍应拦')
+})
+
+test('setHeavyMinFree：改了立刻生效；基线不动', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2400, availCommitMb: 8192, loadPercent: 93 } })
+  const guardian = new ResourceGuardian({ config: config({ heavyMinFreeMb: 1024 }) })
+  guardian.win32 = win32
+  await guardian.start()
+  assert.equal((await guardian.gate('pwsh')).action, 'allow')
+  const applied = guardian.setHeavyMinFree(2400)
+  assert.equal(applied, 2400)
+  assert.equal(guardian.state().heavyMinFreeMb, 2400)
+  assert.equal(guardian.state().baseHeavyMinFreeMb, 1024)
+  assert.equal((await guardian.gate('pwsh')).action, 'deny', '改完下一次重活立即拦')
+})
+
+test('setHeavyMinFree：非法输入归零，不留下 NaN', async () => {
+  const win32 = fakeWin32()
+  const guardian = new ResourceGuardian({ config: config({ heavyMinFreeMb: 1024 }), env: {} })
+  guardian.win32 = win32
+  await guardian.start()
+  assert.equal(guardian.setHeavyMinFree(Number.NaN), 0)
+  assert.equal(guardian.state().heavyMinFreeMb, 0)
+  assert.equal(guardian.setHeavyMinFree(-5), 0)
+})
+
+test('setHeavyMinFree：重置回基线后，重活重新放行', async () => {
   const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2600, availCommitMb: 8192, loadPercent: 92 } })
+  const guardian = new ResourceGuardian({ config: config({ heavyMinFreeMb: 1024, escalateSamples: 2, recoverSamples: 2, warnDelayMs: 0 }), env: {} })
+  guardian.win32 = win32
+  await guardian.start()
+  guardian.setHeavyMinFree(2600)
+  await guardian.gate('pwsh')
+  assert.equal(guardian.state().grade, 'critical')
+  guardian.setHeavyMinFree(guardian.baseHeavyMinFreeMb)
+  await guardian.gate('pwsh')
+  await guardian.gate('pwsh')
+  assert.equal((await guardian.gate('pwsh')).action, 'allow')
+})
+
+test('临时放行一次：只消耗一次，不改停手线；下一次重活仍被拦', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 1200, availCommitMb: 8192, loadPercent: 96 } })
+  const guardian = new ResourceGuardian({ config: config({ heavyMinFreeMb: 1800 }), env: {} })
+  guardian.win32 = win32
+  await guardian.start()
+  assert.equal((await guardian.gate('pwsh')).action, 'deny')
+  assert.equal(guardian.allowOnce(), 1)
+  const once = await guardian.gate('pwsh')
+  assert.equal(once.action, 'allow')
+  assert.equal(once.temporary, true)
+  assert.equal(guardian.state().heavyMinFreeMb, 1800, '不改停手线')
+  guardian.releaseSlot()
+  assert.equal((await guardian.gate('pwsh')).action, 'deny', '只生效一次')
+})
+
+test('临时放行一次：预算闸拒绝时归还令牌，下一次仍可放行', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 1200, availCommitMb: 8192, loadPercent: 96 } })
   const guardian = new ResourceGuardian({
-    config: config({ reserveMemoryMb: 0, criticalFreeMemoryMb: 1024 }),
+    config: config({ heavyMinFreeMb: 1800, budgetMode: 'enforce', maxConcurrency: 1, minConcurrency: 1, queueTimeoutMs: 0, warnRatePerSec: 0 }),
     env: {},
   })
   guardian.win32 = win32
   await guardian.start()
-  guardian.setReserve(2600)
-  assert.equal((await guardian.gate('pwsh')).action, 'deny')
+  guardian.inFlight = 1
+  guardian.allowOnce()
+  const denied = await guardian.gate('pwsh')
+  assert.equal(denied.action, 'deny', '并发满时预算闸仍拒绝')
+  assert.equal(guardian.state().onceAllowRemaining, 1, '预算闸拒绝不消耗临时放行')
+  guardian.releaseSlot()
+  const allowed = await guardian.gate('pwsh')
+  assert.equal(allowed.action, 'allow')
+  assert.equal(allowed.temporary, true)
+  assert.equal(guardian.state().onceAllowRemaining, 0)
+})
 
-  guardian.setReserve(guardian.baseReserveMb)
-  assert.equal((await guardian.gate('pwsh')).action, 'allow', '回落到基线后重活应当可用')
+test('趋势单独变 critical 不拒绝重活：余额充足时放行（2026-12-23 真机复现）', async () => {
+  // 真机现场：预算余 3904 MB、可用物理 4791 MB、CPU 15%，但 dropMbPerMin 触发了
+  // 趋势 critical，结果 pwsh 被「并发 0」拒绝。趋势只该让位/提示，不该单独当资源见底。
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 5000, availCommitMb: 8192, loadPercent: 85 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ maxConcurrency: 3, minConcurrency: 1, heavyMinFreeMb: 1800, warnFreeMemoryMb: 3000, warnRatePerSec: 0 }),
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  win32.state.memory = { totalMb: 32768, availPhysMb: 4700, availCommitMb: 8192, loadPercent: 86 }
+  guardian.tick()
+  assert.equal(guardian.combinedGrade, 'critical', '趋势 1800+ MB/min 应进风险等级 critical')
+  assert.equal(guardian.resourceGrade, 'normal', '资源本身仍 normal')
+  const decision = await guardian.gate('pwsh')
+  assert.equal(decision.action, 'allow', '余额充足时不能仅因趋势拒绝')
+  assert.equal(guardian.state().grade, 'normal')
+  assert.equal(guardian.state().trendGrade, 'critical')
+})
+
+test('临时放行一次只越过停手线：提交/CPU/预算仍生效', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 1200, availCommitMb: 8192, loadPercent: 96 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ heavyMinFreeMb: 1800, maxConcurrency: 3, warnRatePerSec: 0 }),
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+  assert.equal((await guardian.gate('pwsh')).action, 'deny')
+  guardian.allowOnce()
+  const allowed = await guardian.gate('pwsh')
+  assert.equal(allowed.action, 'allow', '临时放行应越过物理停手线')
+  assert.equal(allowed.temporary, true)
+  guardian.releaseSlot()
+
+  // 提交内存见底不是停手线：临时放行不能越过提交 critical。
+  win32.state.memory = { totalMb: 32768, availPhysMb: 5000, availCommitMb: 500, loadPercent: 90 }
+  guardian.tick()
+  assert.equal(guardian.state().grade, 'critical')
+  guardian.allowOnce()
+  assert.equal((await guardian.gate('pwsh')).action, 'deny', '提交内存 critical 时临时放行不该放行')
 })
 
 test('start 与 dispose 竞争：init 还没回来就被卸载，不得留下限制', async () => {

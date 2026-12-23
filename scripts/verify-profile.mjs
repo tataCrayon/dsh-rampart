@@ -74,7 +74,7 @@ function patchText() {
         # 故意设成不可能达到的阈值：本机可用物理永远小于 1 PB，
         # 所以等级**确定**是 critical，门禁必然拦。跟着实测内存走会让这条验收随机失败。
         warnFreeMemoryMb: 1000000000
-        criticalFreeMemoryMb: 1000000000
+        heavyMinFreeMb: 1000000000
         warnCommitMb: 0
         criticalCommitMb: 0
         escalateSamples: 1
@@ -161,14 +161,11 @@ const payload = JSON.parse(readout.text)
 check(payload.grade === 'critical', `返回了压力等级（${payload.grade}，钉死阈值后必须是 critical）`)
 check(payload.deniedCalls >= 1, `计数被拦次数（${payload.deniedCalls}）`)
 check(payload.win32 === true, 'Win32 能力层可用（真读了系统内存）')
-// 预占上线后新增的两组数：必须同时给「重活额度」和「系统原始可用」。
+// 0.5.0 起只给真实可用；重活停手线是阈值，不再有「扣预占」的假读数。
 // 只给前者会让模型以为系统只剩这么点，只给后者会跟拒绝原因对不上账。
-check(
-  payload.availPhysMb === Math.max(0, payload.availPhysMbRaw - payload.reserveMb),
-  `重活可用量 = 原始可用 − 预占（${payload.availPhysMb} = ${payload.availPhysMbRaw} − ${payload.reserveMb}）`,
-)
+check(payload.availPhysMb === payload.availPhysMbRaw, '读数只给真实可用，不再扣预占')
 check(typeof payload.heavyGrade === 'string', `带重活视角等级（${payload.heavyGrade}）`)
-check(payload.reserveMb > 0, `预占额度取到了默认值（${payload.reserveMb} MB）`)
+check(payload.heavyMinFreeMb > 0, `重活停手线取到了默认值（${payload.heavyMinFreeMb} MB）`)
 
 // 0.4.0 硬顶层：插件**只读**状态文件，从不自己建 Job。这里断言的是
 // 「字段在真 profile 里出现在读数里，且没有硬顶时如实报 active=false」。

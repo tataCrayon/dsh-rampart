@@ -10,36 +10,36 @@
 而不是一句「禁止」——后者会让模型反复重试同一条命令：
 
 ```
-资源护栏：pwsh 属于重活，当前内存压力为 critical（可用物理 1807 MB / 总 32381 MB，
-占用 97%，可用提交 1530 MB，其中预占线为 2262 MB（重活不得用掉这一块，原始可用物理 1807 MB））。
-机器已接近卡死临界点，继续跑会拖垮整台机器。
-请改用轻量动作（read/grep/write/todo_write 等），或调用 resource_guard 查看实时读数后
-向用户汇报并等待。
+资源护栏：pwsh 属于重活，当前重活等级为 critical（可用物理 1807 MB / 总 32381 MB，
+占用 94%，可用提交 6530 MB，重活停手线 1800 MB，触发：物理可用 1807 MB ≤ 停手线 1800 MB）。
+请先改用轻量动作（read/grep/write/todo_write 等），或调用 resource_guard 查看是停手线
+还是提交内存触发的；用户可在面板里临时放行一次，或等内存回升后重试。
 ```
 
-那段「其中预占线为 2262 MB（原始可用物理 …）」是刻意的：没有它，模型看到
-「可用物理 1807 MB」却被告知 critical，只会以为护栏坏了然后重试。
+拒绝文案会写明是物理停手线、提交阈值、CPU 还是预算/并发触发的，并明确「不是 OOM 保证」：
+可用提交 6530 MB 时仍然拒绝，是因为用户设的停手线到了，不代表机器马上死。
+不让措辞夸大，模型才不会误以为只剩几百 MB，也不会只拿到一句「禁止」就重试。
 
-另有一个 `resource_guard` 工具。**两组数都给**：`availPhysMb` 是重活还能再吃多少
-（已扣预占），`availPhysMbRaw` 是系统真实可用；`heavyDenyBelowMb` 是真正决定拦不拦的
-那条线（= `max(critical, reserveMb)`）：
+另有一个 `resource_guard` 工具。**无预占扣减**：`availPhysMb` 与 `availPhysMbRaw` 现在
+都是系统真实可用；重活停手线是 `heavyMinFreeMb`（兼容字段 `heavyDenyBelowMb` 同值）：
 
 ```json
 {
-  "grade": "warn", "rawGrade": "warn", "heavyGrade": "critical",
-  "summary": "等级 warn（瞬时 warn）；重活可用物理 783 MB / 总量 32381 MB（占用 97%）（原始 1807 MB，预占线 1024 MB）；可用提交 1530 MB；已拦 2 次，降速 1 次，采样 9 次",
+  "grade": "warn", "rawGrade": "critical", "heavyGrade": "critical",
+  "summary": "等级 warn（瞬时 critical）；重活等级 critical；可用物理 1807 MB / 总量 32381 MB（占用 94%），重活停手线 1800 MB；可用提交 6530 MB；已拦 2 次，降速 1 次，采样 9 次",
   "totalMb": 32381,
-  "availPhysMb": 783, "availPhysMbRaw": 1807,
-  "availCommitMb": 1530, "availCommitMbRaw": 2554,
-  "reserveMb": 1024, "heavyDenyBelowMb": 1024, "loadPercent": 94,
+  "availPhysMb": 1807, "availPhysMbRaw": 1807,
+  "availCommitMb": 6530, "availCommitMbRaw": 6530,
+  "heavyMinFreeMb": 1800, "baseHeavyMinFreeMb": 1800, "onceAllowRemaining": 0, "loadPercent": 94,
   "deniedCalls": 2, "delayedCalls": 1, "samples": 9, "frozenPids": [], "win32": true
 }
 ```
 
-`grade` 是整机等级（`warn`），`heavyGrade` 是重活视角（`critical`）—— 这两个不一致
-正是预占在起作用：机器还没到卡死线，但重活已经该停了。
+`grade`（= `resourceGrade`）是参与准入的资源等级：内存 + CPU。`heavyGrade` 是内存口径；
+`trendGrade` / `combinedGrade` 是风险信号（趋势只进这里），只影响优先级让位与提示，
+不会单独把重活拒掉。停手线与提交/CPU 阈值共用一套分级。
 
-> **别拿 `availPhysMb` 去跟 `criticalFreeMemoryMb` 比对。** 那是 0.3.0 的错误读法，
-> 也正是那个 bug 的来源。判断「现在该不该跑重活」只看等级，判断「什么时候会停」
-> 只看 `heavyDenyBelowMb`。
-
+> **不要自己拿 `availPhysMb` 再减任何「预占」。** 0.5.0 只有一个阈值 `heavyMinFreeMb`，
+> `availPhysMb` 就是真实可用；是否该停重活看 `grade` / `resourceGrade` / `heavyGrade` 与
+> `heavyMinFreeMb`（`heavyDenyBelowMb` 为兼容同值），不再有两个数相加或互相覆盖。
+> 趋势 `trendGrade` 只作风险提示，不单独拒绝。

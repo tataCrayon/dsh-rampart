@@ -94,10 +94,10 @@ const SAMPLE_STATS = {
     availPhysMbRaw: 6231,
     availCommitMb: 12000,
     availCommitMbRaw: 12633,
-    reserveMb: 1024,
-    reserveConfiguredMb: 1024,
-    reserveCeilingMb: 6231,
-    baseReserveMb: 1024,
+    heavyMinFreeMb: 1800,
+    baseHeavyMinFreeMb: 1800,
+    heavyDenyBelowMb: 1800,
+    onceAllowRemaining: 0,
     heavyDenyBelowMb: 1800,
     deniedCalls: 4,
     delayedCalls: 13,
@@ -169,7 +169,8 @@ test('读数是同源相对路径，不是宿主绝对地址', () => {
   const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
   assert.ok(source.includes("new URL('rampart/api/stats', apiBase())"), '必须用相对路径拼路由')
   assert.ok(source.includes("new URL('rampart/api/gc', apiBase())"), 'GC 路由同样必须是相对路径')
-  assert.ok(source.includes("new URL('rampart/api/reserve', apiBase())"), '预占路由同样必须是相对路径')
+  assert.ok(source.includes("new URL('rampart/api/stop', apiBase())"), '停手线路由同样必须是相对路径')
+  assert.ok(source.includes("new URL('rampart/api/allow-once', apiBase())"), '临时放行路由同样必须是相对路径')
   assert.ok(!/https?:\/\/127\.0\.0\.1/.test(source), '不允许硬编码宿主地址（会跨源被拦）')
 
   // 注释里提到 streamBaseUrl 是在解释「为什么不用它」，所以只查代码行
@@ -227,20 +228,15 @@ test('DSH 占用与整机用量画进同一根条，且 DSH 段不与「已用�
   assert.ok(source.includes('Math.min(busyPercent, tree?.treePercent ?? 0)'), 'DSH CPU 必须先夹进整机忙')
 })
 
-test('预占段从空闲里切出来，不混进「已用」（预占一个字节都没占用）', () => {
+test('内存分段不再出现「预占」：只画真实的 DSH / 其他已用 / 空闲', () => {
   const exported = materialize()
-  assert.ok(exported.CSS.includes('.RGpill_tintReserve'), '预占段必须有独立色')
-
+  assert.ok(!exported.CSS.includes('.RGpill_tintReserve'), '不应再有预占段色')
   const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
-  // 画「已用」必须用**原始**可用量：拿扣过预占的数去算已用，会把预占谎报成占用内存
-  assert.ok(source.includes('guard.availPhysMbRaw ?? guard.availPhysMb'), '已用/空闲必须按原始读数算')
-  assert.ok(source.includes('Math.min(guard.reserveMb ?? 0, freePhysMb)'), '预占段不能超出空闲段')
-  assert.ok(source.includes('freePhysMb - reserveMb'), '空闲段要减掉预占，否则总量会超出 100%')
-  // 面板要同时给出「重活可用」与「原始可用」，否则用户对不上任务管理器
-  assert.ok(source.includes("'guard.heavyFree'"), '必须有一行说明重活可用额度')
-  assert.ok(source.includes("'guard.heavyFreeValue'"), '重活可用额度要与原始值并列显示')
-  // 「整机可用提交内存」那一行同理：显示扣过预占的数会跟任务管理器对不上
-  assert.ok(source.includes('guard.availCommitMbRaw ?? guard.availCommitMb'), '可用提交也按原始读数显示')
+  assert.ok(!source.includes('guard.legendReserve'), '不应再画「预占」图例')
+  assert.ok(source.includes('guard.availPhysMbRaw ?? guard.availPhysMb'), '按真实读数画已用/空闲')
+  assert.ok(source.includes('share: shareOf(freePhysMb, totalMb)'), '空闲段不再减假额度')
+  assert.ok(source.includes("'guard.heavyFree'"), '面板仍显示系统真实可用物理')
+  assert.ok(source.includes('guard.availCommitMbRaw ?? guard.availCommitMb'), '可用提交按原始读数显示')
 })
 
 test('面板永远向上展开（与 DSH 上下文面板一致），空间不够只压高度不换方向', () => {
@@ -325,26 +321,13 @@ test('根节点是 Fragment：flex item 仍是那个 span，portal 不占用 doc
   }
 })
 
-test('预占上限的文案与代码一致：上限是「此刻可用物理内存」，不是「空闲 − critical」', () => {
-  const exported = materialize()
-  const zhCap = exported.zh['guard.reserveCeiling']
-  const enCap = exported.en['guard.reserveCeiling']
-  // 代码里 reserveCeilingMb() 只夹当前空闲（再受 8192 固定天花板），从来没有减过 critical。
-  // 文案写成减法时，用户会以为 4.1 GB 空闲只能填 2.3 GB，而实际能填 4.1 GB。
-  assert.ok(!/critical/.test(zhCap), `中文上限文案不能提 critical 减法：${zhCap}`)
-  assert.ok(!/critical/.test(enCap), `英文上限文案不能提 critical 减法：${enCap}`)
-  assert.ok(zhCap.includes('{mb}'), '必须留占位符，否则面板上显示不出具体数')
-  assert.ok(enCap.includes('{mb}'), '英文同样要留占位符')
-})
-
-// 面板必须把「重活会在空闲 ≤ X 时被停」这个数说出来。0.3.0 的 bug 正是这个数
-// 被当成「预占值」悄悄变成了 critical + 预占，用户可以填一个自己都不知道后果的值。
-test('预占面板说明里的拦截线来自宿主（heavyDenyBelowMb），不是自己算的', () => {
+test('停手线面板说明来自宿主，不自己算阈值', () => {
   const source = readFileSync(new URL('../client/source.js', import.meta.url), 'utf8')
-  assert.ok(source.includes('guard.heavyDenyBelowMb ?? 0'), '拦截线必须取宿主给的数')
-  assert.ok(source.includes("'guard.reserveDenyBelow'"), '必须有一行说明「空闲 ≤ X 时停重活」')
-  // 基线字段名要与宿主返回的一致，否则「重置」提示会永远显示 0
-  assert.ok(source.includes('guard.baseReserveMb ?? 0'), 'baseReserveMb 必须与宿主 stats 字段对齐')
+  assert.ok(source.includes('guard.heavyMinFreeMb ?? guard.heavyDenyBelowMb'), '停手线取宿主给的值')
+  assert.ok(source.includes("'guard.reserveNote'"), '必须解释这是阈值，不是占用的内存')
+  assert.ok(source.includes("'guard.stopNow'"), '必须写出「当前真实可用 vs 停手线」')
+  assert.ok(source.includes('guard.baseHeavyMinFreeMb ?? 0'), '基线字段与宿主对齐')
+  assert.ok(source.includes("'guard.allowOnce'"), '面板提供临时放行一次入口')
 })
 
 test('读数条挪到上下文占用环右边（靠 CSS order，不是 slot order）', () => {
@@ -462,35 +445,44 @@ test('ensureStyles 在 HMR 后会用新内容替换旧样式标签，而不是�
   }
 })
 
-test('预占调节走 POST /reserve，重置走 DELETE，且都受超时保护', async () => {
+test('停手线调节走 POST /stop，重置走 DELETE，都受超时保护', async () => {
   const exported = materialize()
-  assert.equal(typeof exported.requestReserve, 'function')
+  assert.equal(typeof exported.requestStopLine, 'function')
   await withGlobals(async ({ setFetch, calls }) => {
-    setFetch(() => ({ ok: true, json: async () => ({ ok: true, reserveMb: 1536 }) }))
-    const saved = await exported.requestReserve(2048, 40)
-    // 客户端把「填的值」带回来：面板要据此判断是否被上限夹过。
-    assert.deepEqual(saved, { ok: true, reserveMb: 1536, requestedMb: 2048 })
+    setFetch(() => ({ ok: true, json: async () => ({ ok: true, heavyMinFreeMb: 1536 }) }))
+    const saved = await exported.requestStopLine(2048, 40)
+    assert.deepEqual(saved, { ok: true, heavyMinFreeMb: 1536, requestedMb: 2048 })
     assert.equal(calls[0].init.method, 'POST')
-    assert.deepEqual(JSON.parse(calls[0].init.body), { reserveMemoryMb: 2048 })
-    assert.ok(calls[0].url.endsWith('/rampart/api/reserve'))
-
-    await exported.requestReserve(undefined, 40)
-    assert.equal(calls[1].init.method, 'DELETE', '重置是 DELETE，不是 POST 0')
+    assert.deepEqual(JSON.parse(calls[0].init.body), { heavyMinFreeMb: 2048 })
+    assert.ok(calls[0].url.endsWith('/rampart/api/stop'))
+    await exported.requestStopLine(undefined, 40)
+    assert.equal(calls[1].init.method, 'DELETE')
     assert.equal(calls[1].init.body, undefined)
   })
 })
 
-test('预占保存失败时返回失败对象（带状态码，界面才能说清是哪一层拦的）', async () => {
+test('临时放行一次只发 POST /allow-once，且受超时保护', async () => {
+  const exported = materialize()
+  await withGlobals(async ({ setFetch, calls }) => {
+    setFetch(() => ({ ok: true, json: async () => ({ ok: true, onceAllowRemaining: 1 }) }))
+    const result = await exported.requestAllowOnce(40)
+    assert.equal(result.onceAllowRemaining, 1)
+    assert.equal(calls[0].init.method, 'POST')
+    assert.ok(calls[0].url.endsWith('/rampart/api/allow-once'))
+  })
+})
+
+test('停手线保存失败时返回失败对象（带状态码，界面才能说清是哪一层拦的）', async () => {
   const exported = materialize()
   await withGlobals(async ({ setFetch }) => {
     setFetch(() => ({ ok: false, status: 405, json: async () => ({ ok: false, error: 'method-not-allowed' }) }))
-    const denied = await exported.requestReserve(1024, 40)
+    const denied = await exported.requestStopLine(1024, 40)
     assert.equal(denied.ok, false)
     assert.equal(denied.error, 'method-not-allowed')
     assert.equal(denied.status, 405, '必须带状态码：面板要据此区分围栏 403 / 路由缺失 404 / 能力缺失 501')
 
     setFetch(() => new Promise(() => {}))
-    const timedOut = await exported.requestReserve(1024, 40)
+    const timedOut = await exported.requestStopLine(1024, 40)
     assert.equal(timedOut.ok, false, '超时也必须是失败对象，否则按钮永远停在「保存中」')
     assert.match(timedOut.error, /abort|timeout/i)
   })

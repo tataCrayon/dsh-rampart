@@ -1,5 +1,5 @@
 /**
- * 探针：宿主里那条 /rampart/api/reserve 到底在不在。
+ * 探针：宿主里那条 /rampart/api/stop 到底在不在。
  *
  * 用 `node scripts/probe-reserve-route.mjs [baseUrl]` 跑。只读性质：POST 一个 2048，
  * 成功后立刻 DELETE 回基线，不在磁盘上留下覆盖文件。
@@ -26,11 +26,11 @@ async function probe(method, path, body) {
 }
 
 const stats = await probe('GET', '/rampart/api/stats')
-const reserve = await probe('POST', '/rampart/api/reserve', { reserveMemoryMb: 2048 })
-await probe('DELETE', '/rampart/api/reserve')
+const reserve = await probe('POST', '/rampart/api/stop', { heavyMinFreeMb: 2048 })
+await probe('DELETE', '/rampart/api/stop')
 const unknown = await probe('GET', '/rampart/api/nope')
 
 const routeExists = reserve.status !== 404 || !/not found/i.test(reserve.text)
-console.log(`\nreserve 路由存在：${routeExists}`)
+console.log(`\nstop 路由存在：${routeExists}`)
 console.log(`stats 路由存在：${stats.status !== 404 || !/not found/i.test(stats.text)}`)
 console.log(`未知路径仍 404/403：${unknown.status === 404 || unknown.status === 403}`)

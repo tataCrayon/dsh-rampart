@@ -75,10 +75,29 @@ try {
 } catch {
   appBootPath = undefined
 }
-test('engines.dsh 按 0.3 真实兼容性检查器接受 0.3.0-rc.3、拒绝 0.4 预发布', { skip: appBootPath === undefined }, async () => {
+test('engines.dsh 是开放下界 >=0.2.1-rc.1：不设 DSH 上限，兼容未来版本', { skip: appBootPath === undefined }, async () => {
   const { evaluatePluginCompatibility } = await import(appBootPath)
   const fs = await import('node:fs')
   const manifest = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.engines.dsh, '>=0.2.1-rc.1', '只写下界，不写不存在的 0.4.0 上限')
   assert.equal(evaluatePluginCompatibility(manifest, {}, '0.3.0-rc.3'), undefined)
-  assert.notEqual(evaluatePluginCompatibility(manifest, {}, '0.4.0-rc.1'), undefined)
+  assert.equal(evaluatePluginCompatibility(manifest, {}, '0.4.0-rc.1'), undefined, '0.4 预发布也应兼容')
+  assert.equal(evaluatePluginCompatibility(manifest, {}, '0.4.3'), undefined, '0.4 正式版也应兼容')
+  assert.equal(evaluatePluginCompatibility(manifest, {}, '2.0.0'), undefined, '未来大版本不设上限')
+  const tooOld = evaluatePluginCompatibility(manifest, {}, '0.2.0')
+  assert.notEqual(tooOld, undefined, '低于下界仍应被拒绝')
+})
+test('展示元数据：中文介绍要同时讲清解决什么问题、用来干什么，且不再提已删除的预占额度', async () => {
+  const fs = await import('node:fs')
+  const zh = JSON.parse(fs.readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'))
+  const en = JSON.parse(fs.readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'))
+  const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  for (const text of [zh.meta.description, en.meta.description, pkg.description]) {
+    assert.match(text, /内存|memory/i)
+    assert.match(text, /CPU/)
+    assert.doesNotMatch(text, /预占|reserve/i, '预占在 0.5.0 已删除，介绍不能再说还能划预占额度')
+  }
+  // 解决什么问题（扇出重活/崩溃风险）+ 用来干什么（护栏/限流/放行/读数/面板）都要有
+  for (const needle of ['扇出', '换页', '护栏', '并发', '限速', '停手线', '读数']) assert.ok(zh.meta.description.includes(needle), `中文介绍缺少「${needle}」`)
+  assert.ok(zh.meta.description.length >= 150, '中文介绍要能独立看懂，不能只有一个功能短句')
 })

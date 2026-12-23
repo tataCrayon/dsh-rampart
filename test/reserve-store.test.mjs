@@ -47,7 +47,7 @@ test('保存后能读回来，且写的是整洁的 JSON', () => {
   assert.equal(saved.ok, true)
   assert.deepEqual(loadReserveOverride(env), { value: 2048, path: saved.path })
   const text = readFileSync(saved.path, 'utf8')
-  assert.match(text, /"reserveMemoryMb": 2048/, '字段名是手工可读的')
+  assert.match(text, /"heavyMinFreeMb": 2048/, '字段名是手工可读的')
 })
 
 test('保存时负数与小数的处理：夹到 0 / 向下取整', () => {
@@ -75,8 +75,10 @@ test('文件被写坏时静默回落，不抛错', () => {
   writeFileSync(path, '{ not json', 'utf8')
   assert.equal(loadReserveOverride(env), undefined, '坏文件等于没有覆盖，插件仍要能起来')
 
-  writeFileSync(path, JSON.stringify({ reserveMemoryMb: '1024' }), 'utf8')
+  writeFileSync(path, JSON.stringify({ heavyMinFreeMb: '1024' }), 'utf8')
   assert.equal(loadReserveOverride(env), undefined, '字符串不做隐式强转')
+  writeFileSync(path, JSON.stringify({ reserveMemoryMb: 2600 }), 'utf8')
+  assert.equal(loadReserveOverride(env).value, 2600, '旧文件的 reserveMemoryMb 仍可迁移读取')
 })
 
 test('重置会删掉覆盖；本来没有覆盖也算成功', () => {

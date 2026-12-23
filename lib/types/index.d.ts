@@ -26,27 +26,8 @@ export interface GuardConfig {
   enabled: boolean
   /** 可用物理内存低于此值进入 warn（只降速 + 提醒）。 */
   warnFreeMemoryMb: number
-  /** 可用物理内存低于此值进入 critical（拦重活）。 */
-  criticalFreeMemoryMb: number
-  /** 可用提交内存低于此值进入 warn；0 表示不检查。 */
-  warnCommitMb: number
-  /** 可用提交内存低于此值进入 critical；0 表示不检查。 */
-  criticalCommitMb: number
-  /**
-   * 为轻活预占的内存额度（MB），默认 1024，0 表示关闭。
-   *
-   * 语义是**额度划拨**，不是真实占用：它从「重活准入」的读数里扣掉这么多可用量
-   * （`availPhysMb - reserveMemoryMb`），于是重活会在系统还剩这一块时就先被拦，
-   * 把最后一块留给 `read`/`grep`/`write`/汇报。进程本身一个字节都不多占，
-   * 因此永远可逆、也不会因为预占本身导致 OOM。
-   *
-   * 只影响 `gate()` 的重活判定与读数展示：`grade`/`rawGrade`（整机压力等级、
-   * 降优先级时机）仍按系统真实读数走。
-   *
-   * 这个字段是**基线**：面板上调整的值存在用户层（profile 目录下的
-   * `rampart.reserve.json`），优先级高于它；面板「重置」即回落到这里的值。
-   */
-  reserveMemoryMb: number
+  /** 重活停手线（MB）：真实可用物理 ≤ 此值时进入 critical、暂停重活；0 = 关闭；默认 1800。 */
+  heavyMinFreeMb: number
   /** 连续多少轮采样越线才升级。 */
   escalateSamples: number
   /** 连续多少轮采样回线才降级。 */
@@ -81,11 +62,11 @@ export interface GuardConfig {
   // ---- 0.4.0 预算层 ----
 
   /**
-   * 预算模式。升级后默认 `off`，行为与 0.3.3 完全一致。
+   * 预算模式。0.5.0 起默认 `enforce`。
    *
-   * - `off`：只看「水位线 + 等级」，不算预算、不做并发闸（0.3.x 语义）
+   * - `off`：只看「停手线 + 内存等级」，不算预算、不做并发闸（0.3.x 语义）
    * - `observe`：算预算与并发额度并显示，但**不拦**
-   * - `enforce`：预算、并发闸、限速、CPU 分级全部生效
+   * - `enforce`：预算、并发闸、限速、资源等级（内存 + CPU）全部生效；趋势只作风险提示
    */
   budgetMode: 'off' | 'observe' | 'enforce'
   /** DSH 整树提交内存预算（MB）；0 = 由 `systemReserveMb` / `systemReserveRatio` 推导。 */
@@ -116,7 +97,7 @@ export interface GuardConfig {
   warnBurst: number
   /** 趋势判定的观察窗口（ms）。 */
   trendWindowMs: number
-  /** 内存下降多快算 warn（MB/分钟）；0 = 关闭趋势判定。 */
+  /** 内存下降多快算 warn（MB/分钟）；0 = 关闭趋势判定。趋势只影响风险等级/优先级让位与提示，不单独拒绝重活。 */
   trendDropMbPerMin: number
   /** 同一原因的连续拒绝在这个窗口内只计一次（面板计数用）。 */
   denyCooldownMs: number

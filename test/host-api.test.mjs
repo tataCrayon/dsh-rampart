@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { MAX_RESERVE_MB, ROUTE_PREFIX, TreeSampler, createStatsHandler } from '../lib/host-api.js'
+import { MAX_HEAVY_STOP_MB, ROUTE_PREFIX, TreeSampler, createStatsHandler } from '../lib/host-api.js'
 
 /**
  * 造一个能力集合，并记录被真实枚举了几次。
@@ -168,29 +168,15 @@ test('未知路径统一 404，且不影响合法路径', async () => {
   assert.equal(ok.read().body.ok, true)
 })
 
-// ── /reserve：面板上调预占额度 ───────────────────────────────────────────
+// ── /stop：面板上调重活停手线 ──────────────────────────────────────────────
 
-/**
- * 造一个只带请求体的假 IncomingMessage。
- *
- * 路由用 `req.on('data'|'end'|'error')` 读 body，所以这里只要一个能同步吐出
- * 片段的事件机就够了 —— 不需要真 socket，也就没有端口和清理问题。
- * @param {string} text 请求体文本。
- * @returns {object} 假请求。
- */
-function bodyReq(text) {
+function bodyReq(text, url = `${ROUTE_PREFIX}/stop`) {
   const listeners = new Map()
   const req = {
-    method: 'POST',
-    url: `${ROUTE_PREFIX}/reserve`,
-    socket: {},
-    on(event, fn) {
-      listeners.set(event, fn)
-      return req
-    },
+    method: 'POST', url, socket: {},
+    on(event, fn) { listeners.set(event, fn); return req },
     destroy() {},
   }
-  // 下一拍再发：路由是先挂监听、再 await 的，同步发会丢事件。
   queueMicrotask(() => {
     if (text.length > 0) listeners.get('data')?.(Buffer.from(text, 'utf8'))
     listeners.get('end')?.()
@@ -198,114 +184,90 @@ function bodyReq(text) {
   return req
 }
 
-/**
- * 造一个记账用的 setReserve / resetReserve。
- * @param {number} [baseline] 重置回落的基线。
- * @returns {object} 依赖与记账。
- */
-function reserveSpies(baseline = 1024, ceiling = Number.POSITIVE_INFINITY) {
+function stopSpies(baseline = 1800) {
   const calls = []
   return {
     calls,
-    setReserve: (mb) => {
-      calls.push(mb)
-      return mb
-    },
-    resetReserve: () => {
-      calls.push(`reset:${baseline}`)
-      return baseline
-    },
-    reserveCeiling: () => ceiling,
+    setHeavyMinFree: (mb) => { calls.push(mb); return { applied: mb, persisted: true } },
+    resetHeavyMinFree: () => { calls.push(`reset:${baseline}`); return { applied: baseline, persisted: true } },
+    stopCeiling: () => MAX_HEAVY_STOP_MB,
+    allowOnce: () => 1,
   }
 }
 
-test('POST /reserve 改额度：传数字就生效，并回显实际值与上限', async () => {
-  const spies = reserveSpies()
+test('POST /stop 改停手线：数字原样生效，返回 applied 与 ceiling', async () => {
+  const spies = stopSpies()
   const { res, read } = fakeRes()
-  await handler(spies)(bodyReq(JSON.stringify({ reserveMemoryMb: 2048 })), res)
+  await handler(spies)(bodyReq(JSON.stringify({ heavyMinFreeMb: 2048 })), res)
   assert.equal(read().status, 200)
-  assert.equal(read().body.reserveMb, 2048)
-  assert.equal(read().body.requestedMb, 2048)
+  assert.equal(read().body.heavyMinFreeMb, 2048)
   assert.deepEqual(spies.calls, [2048])
 })
 
-test('POST /reserve 报出「当前空闲」这个上限，面板据此画出滑杆范围', async () => {
-  // 空闲只有 1700 MB 时，面板不该允许拖到 4 GB —— 那多出来的是空气。
-  const spies = reserveSpies(1024, 1700)
+test('POST /stop 超过 8192 上限被夹住，不把停手线抬到天上', async () => {
+  const spies = stopSpies()
   const { res, read } = fakeRes()
-  await handler(spies)(bodyReq(JSON.stringify({ reserveMemoryMb: 900 })), res)
-  assert.equal(read().body.ceilingMb, 1700)
+  await handler(spies)(bodyReq(JSON.stringify({ heavyMinFreeMb: 102400 })), res)
+  assert.equal(read().body.heavyMinFreeMb, MAX_HEAVY_STOP_MB)
+  assert.equal(read().body.clamped, true)
+  assert.deepEqual(spies.calls, [MAX_HEAVY_STOP_MB])
 })
 
-test('POST /reserve 的取值本身不被上限夹，只有固定天花板兜底', async () => {
-  // 线高过 critical 是正当用法（临时把停重活的水位抬到 3 GB），不该被「空闲 − critical」
-  // 这类推导拦下。这条守着 0.3.1 之前差点写错的那个上限。
-  const spies = reserveSpies(1024, 4096)
-  const { res, read } = fakeRes()
-  await handler(spies)(bodyReq(JSON.stringify({ reserveMemoryMb: 3000 })), res)
-  assert.equal(read().body.reserveMb, 3000, '3000 < 天花板，应原样生效')
-  assert.equal(read().body.ceilingMb, 4096, '上限只由当前空闲与固定天花板决定')
-})
-
-test('POST /reserve 超过上限被夹住，不把重活线永久抬到天上', async () => {
-  // 手滑把 1024 打成 102400 时，线会高过任何空闲，护栏拦下一切重活，
-  // 看起来像「插件坏了」。夹到固定天花板比接受这个值更接近用户本意。
-  const spies = reserveSpies()
-  const { res, read } = fakeRes()
-  await handler(spies)(bodyReq(JSON.stringify({ reserveMemoryMb: 102400 })), res)
-  assert.equal(read().body.reserveMb, MAX_RESERVE_MB)
-  assert.deepEqual(spies.calls, [MAX_RESERVE_MB])
-})
-
-test('POST /reserve 拒绝非法值：负数 / 字符串 / 缺字段都不落到护栏上', async () => {
-  for (const payload of ['{"reserveMemoryMb": -1}', '{"reserveMemoryMb": "1024"}', '{}']) {
-    const spies = reserveSpies()
+test('POST /stop 拒绝非法值：负数 / 字符串 / 缺字段都不落到护栏上', async () => {
+  for (const payload of ['{"heavyMinFreeMb": -1}', '{"heavyMinFreeMb": "1024"}', '{}']) {
+    const spies = stopSpies()
     const { res, read } = fakeRes()
     await handler(spies)(bodyReq(payload), res)
     assert.equal(read().status, 400, `应当拒绝 ${payload}`)
-    assert.deepEqual(spies.calls, [], '非法输入不能改到护栏')
+    assert.deepEqual(spies.calls, [])
   }
 })
 
-test('POST /reserve 拒绝坏 JSON 与超大 body', async () => {
-  const spies = reserveSpies()
+test('POST /stop 拒绝坏 JSON 与超大 body', async () => {
+  const spies = stopSpies()
   const bad = fakeRes()
   await handler(spies)(bodyReq('not json'), bad.res)
   assert.equal(bad.read().status, 500)
-  assert.deepEqual(spies.calls, [])
-
   const huge = fakeRes()
-  await handler(spies)(bodyReq(`{"reserveMemoryMb":${'1'.repeat(9000)}}`), huge.res)
-  assert.equal(huge.read().status, 500, '超限 body 必须被拒，而不是先攒进内存')
-  assert.deepEqual(huge.calls ?? [], [])
-})
-
-test('DELETE /reserve 重置：回落到基线，且删除用户覆盖', async () => {
-  const spies = reserveSpies(1536)
-  const { res, read } = fakeRes()
-  await handler(spies)(
-    { method: 'DELETE', url: `${ROUTE_PREFIX}/reserve`, socket: {}, on() {}, destroy() {} },
-    res,
-  )
-  assert.equal(read().status, 200)
-  assert.equal(read().body.reserveMb, 1536)
-  assert.equal(read().body.reset, true)
-  assert.deepEqual(spies.calls, ['reset:1536'])
-})
-
-test('GET /reserve 被 405 挡住（跨站 <img> 不能改额度）', async () => {
-  const spies = reserveSpies()
-  const { res, read } = fakeRes()
-  await handler(spies)({ method: 'GET', url: `${ROUTE_PREFIX}/reserve`, socket: {} }, res)
-  assert.equal(read().status, 405)
+  await handler(spies)(bodyReq(`{"heavyMinFreeMb":${'1'.repeat(9000)}}`), huge.res)
+  assert.equal(huge.read().status, 500)
   assert.deepEqual(spies.calls, [])
 })
 
-test('没有 setReserve 能力时 /reserve 回 501，而不是假装成功', async () => {
+test('DELETE /stop 重置回基线', async () => {
+  const spies = stopSpies(1800)
   const { res, read } = fakeRes()
-  await handler({ setReserve: undefined })(
-    { method: 'POST', url: `${ROUTE_PREFIX}/reserve`, socket: {}, on() {}, destroy() {} },
-    res,
-  )
-  assert.equal(read().status, 501)
+  await handler(spies)({ method: 'DELETE', url: `${ROUTE_PREFIX}/stop`, socket: {}, on() {}, destroy() {} }, res)
+  assert.equal(read().status, 200)
+  assert.equal(read().body.heavyMinFreeMb, 1800)
+  assert.equal(read().body.reset, true)
+})
+
+test('落盘失败时 POST /stop 明确 500，不假装生效', async () => {
+  const spies = { ...stopSpies(), setHeavyMinFree: () => ({ applied: 1800, persisted: false, error: 'no-profile-dir' }) }
+  const { res, read } = fakeRes()
+  await handler(spies)(bodyReq(JSON.stringify({ heavyMinFreeMb: 2048 })), res)
+  assert.equal(read().status, 500)
+  assert.equal(read().body.ok, false)
+})
+
+test('GET /stop 被 405 挡住；没有写能力时回 501', async () => {
+  const spies = stopSpies()
+  const blocked = fakeRes()
+  await handler(spies)({ method: 'GET', url: `${ROUTE_PREFIX}/stop`, socket: {} }, blocked.res)
+  assert.equal(blocked.read().status, 405)
+  const unsupported = fakeRes()
+  await handler({})(bodyReq(JSON.stringify({ heavyMinFreeMb: 2048 })), unsupported.res)
+  assert.equal(unsupported.read().status, 501)
+})
+
+test('POST /allow-once 只允许 POST，并回剩余次数', async () => {
+  const spies = stopSpies()
+  const { res, read } = fakeRes()
+  await handler(spies)(bodyReq('', `${ROUTE_PREFIX}/allow-once`), res)
+  assert.equal(read().status, 200)
+  assert.equal(read().body.onceAllowRemaining, 1)
+  const blocked = fakeRes()
+  await handler(spies)({ method: 'GET', url: `${ROUTE_PREFIX}/allow-once`, socket: {} }, blocked.res)
+  assert.equal(blocked.read().status, 405)
 })

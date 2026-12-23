@@ -11,22 +11,17 @@ import assert from 'node:assert/strict'
 
 import {
   GradeTracker,
-  MAX_RESERVE_MB,
-  applyReserve,
   decideCall,
   gradeOf,
-  heavyThresholds,
   isHeavyTool,
-  normalizeCeiling,
   normalizeSnapshot,
-  reserveCeilingMb,
   wildcardToRegExp,
 } from '../lib/pressure.js'
 
 /** 一份可用的默认阈值，与插件默认配置一致。 */
 const THRESHOLDS = {
   warnFreeMemoryMb: 2048,
-  criticalFreeMemoryMb: 1024,
+  heavyMinFreeMb: 1024,
   warnCommitMb: 3072,
   criticalCommitMb: 1536,
 }
@@ -169,123 +164,58 @@ test('decideCall：轻工具在任何等级都不受影响', () => {
   }
 })
 
-// ── 预占额度（reserveMemoryMb）────────────────────────────────────────────
-
-test('applyReserve：读数展示「重活还能再吃多少」= 空闲 − 预占', () => {
-  const shifted = applyReserve(snap(3000, 5000), 1024)
-  assert.equal(shifted.availPhysMb, 1976, '展示值 = 3000 − 1024')
-  assert.equal(shifted.availPhysMbBeforeReserve, 3000, '原始读数必须留着，否则拒绝原因没法交代')
-  assert.equal(shifted.availCommitMbBeforeReserve, 5000)
-  assert.equal(shifted.reserveMb, 1024)
+test('gradeOf：可用物理零、等于阈值、低于阈值都必须判 critical（不能当未知）', () => {
+  assert.equal(gradeOf(snap(0, 0), THRESHOLDS), 'critical')
+  assert.equal(gradeOf(snap(1024, 8192), THRESHOLDS), 'critical')
+  assert.equal(gradeOf(snap(500, 8192), THRESHOLDS), 'critical')
 })
 
-test('applyReserve：提交内存不受预占影响（它是另一个资源池）', () => {
-  // 早先一并扣提交量，导致「可用提交」凭空缩水，和任务管理器对不上账。
-  const shifted = applyReserve(snap(3000, 5000), 1024)
-  assert.equal(shifted.availCommitMb, 5000)
+test('gradeOf：读不到总量与可用量时不编造等级', () => {
+  assert.equal(gradeOf(normalizeSnapshot({ availPhysMb: 0, availCommitMb: 0 }), THRESHOLDS), 'normal')
 })
 
-test('applyReserve：额度为 0 时是恒等变换（不改变判定结果）', () => {
-  const base = snap(3000, 5000)
-  const shifted = applyReserve(base, 0)
-  assert.equal(shifted.availPhysMb, base.availPhysMb)
-  assert.equal(shifted.availCommitMb, base.availCommitMb)
-  assert.equal(gradeOf(shifted, THRESHOLDS), gradeOf(base, THRESHOLDS))
+test('normalizeSnapshot：总量与可用量算出占用百分比；总量未知不造百分比', () => {
+  const s = normalizeSnapshot({ totalMb: 32768, availPhysMb: 2048, availCommitMb: 4096 })
+  assert.equal(s.loadPercent, 94)
+  assert.equal(s.totalMb, 32768)
+  assert.equal(normalizeSnapshot({ availPhysMb: 1000 }).loadPercent, 0)
 })
 
-test('applyReserve：额度超过当前空闲时被夹到空闲', () => {
-  // 空闲 600 MB 却要预占 2048 MB：多出来的 1448 MB 是空气。夹住而不是报 2048，
-  // 否则读数会显示一个机器上根本不存在的字数。
-  const shifted = applyReserve(snap(600, 900), 2048)
-  assert.equal(shifted.reserveMb, 600, '实际生效额度被夹到空闲')
-  assert.equal(shifted.reserveConfiguredMb, 2048, '填进去的原值要留着，面板才能说清为什么不够')
-  assert.equal(shifted.availPhysMb, 0, '夹到空闲后没有剩余')
-  assert.equal(shifted.availCommitMb, 900, '提交量不参与夹')
+test('gradeOf：提交内存未知（0）不被当成耗尽', () => {
+  assert.equal(gradeOf(snap(9000, 0), THRESHOLDS), 'normal')
 })
 
-test('reserveCeilingMb：上限是当前空闲，再受固定天花板约束', () => {
-  // 线可以高过 critical（那正是它的用途），但不能高过当前空闲 —— 否则读数会显示一个
-  // 机器上根本不存在的数，且等价于宣布「此刻已经越线」。
-  assert.equal(reserveCeilingMb(snap(5000, 8192), 8192), 5000)
-  assert.equal(reserveCeilingMb(snap(5000, 8192), 2560), 2560, '固定天花板更小时取天花板')
-  assert.equal(reserveCeilingMb(snap(1700, 8192), 8192), 1700, '空闲更小时取空闲')
-  // 总量读不到（非 Win32 / 能力层缺失）：没有可信空闲值，不能把上限压成 0，
-  // 否则所有非 Windows 环境下「调大预占」都会失败。
-  assert.equal(reserveCeilingMb(normalizeSnapshot({ availPhysMb: 0 }), 8192), 8192)
+// ── 唯一阈值 heavyMinFreeMb ────────────────────────────────────────────────
+
+test('heavyMinFreeMb 是唯一物理水位线：低于它才是 critical，不再叠加第二层预占', () => {
+  const real = { ...THRESHOLDS, heavyMinFreeMb: 1800, warnFreeMemoryMb: 3000 }
+  assert.equal(gradeOf(snap(1801), real), 'warn')
+  assert.equal(gradeOf(snap(1800), real), 'critical')
+  assert.equal(gradeOf(snap(1024), real), 'critical')
 })
 
-test('applyReserve：提交量未知（0）不能被当成「耗尽」', () => {
-  // commit=0 的含义是「这一项拿不到」。减成 0 或比水位线都会把「未知」变成「耗尽」。
-  // 用一份空闲足够高的快照：那样物理这条线不会盖住提交这条线的结论。
-  const shifted = applyReserve(snap(9000, 0), 1024)
-  assert.equal(shifted.availCommitMb, 0)
-  assert.equal(gradeOf(shifted, THRESHOLDS), 'normal', '提交未知时只看物理：9000 高于两条线')
+test('heavyMinFreeMb=0 关闭物理线，但仍按提交内存定级', () => {
+  const off = { ...THRESHOLDS, heavyMinFreeMb: 0 }
+  assert.notEqual(gradeOf(snap(300, 8192), off), 'critical')
+  assert.equal(gradeOf(snap(8192, 800), off), 'critical')
 })
 
-test('heavyThresholds：拦截线取 max(critical, 预占)，不是相加', () => {
-  // 这是今天那个 bug 的正面断言。本机实配 critical 1800、预占 2262：
-  // 旧实现把「空闲 − 预占」喂给没变过的 critical，拦截线变成 1800 + 2262 = 4062 MB。
-  // 注意这里的 THRESHOLDS.criticalFreeMemoryMb 是 1024，所以用 1800 的配置来断言。
-  const real = { ...THRESHOLDS, criticalFreeMemoryMb: 1800 }
-  assert.equal(heavyThresholds(real, 2262).criticalFreeMemoryMb, 2262)
-  assert.equal(heavyThresholds(real, 1024).criticalFreeMemoryMb, 1800, '预占更小时以 critical 为准')
-  assert.equal(heavyThresholds(real, 0).criticalFreeMemoryMb, 1800, '不开预占时阈值原样')
-  // warn 线不动：预占只决定「什么时候停」，不该顺手改「什么时候降速」
-  assert.equal(heavyThresholds(real, 2262).warnFreeMemoryMb, real.warnFreeMemoryMb)
-})
-
-test('预占的意义：把线画在预占上，机器还剩 4 GB 时照样放行重活', () => {
-  const real = { ...THRESHOLDS, criticalFreeMemoryMb: 1800, warnFreeMemoryMb: 3000 }
-  const heavyCfg = heavyThresholds(real, 2262)
-  // 4000/3000 在 warn 区间（>2262 且 <3000 的是 2400 与 2262 也都在线下），都不该 critical
-  for (const free of [4000, 3000, 2400, 2263]) {
-    assert.notEqual(gradeOf(snap(free, 8192), heavyCfg), 'critical', `空闲 ${free} MB 高于预占线，不该拦重活`)
-  }
-  assert.equal(gradeOf(snap(2262, 8192), heavyCfg), 'critical', '正好压线就拦（≤ 阈值）')
-  // critical 比预占线更保守时，最终由 critical 决定。
-  // 注意 warn 线：1900 在 warn(3000) 之下会是 warn —— 用的是「不 critical」而不是「normal」。
-  const tighter = heavyThresholds(real, 1024)
-  assert.notEqual(gradeOf(snap(1900, 8192), tighter), 'critical', '1900 高于 critical 1800，不该拦')
-  assert.equal(gradeOf(snap(1700, 8192), tighter), 'critical')
-})
-
-test('decideCall：拒绝原因必须交代预占线，否则读数与判定自相矛盾', () => {
+test('decideCall：拒绝原因写停手线与触发原因，不再出现「预占」', () => {
   const policy = { heavyTools: ['pwsh'], denyHeavyOnCritical: true }
-  const shifted = applyReserve(snap(2000, 8192), 1024)
-  const decision = decideCall({ grade: 'critical', toolName: 'pwsh', policy, snapshot: shifted })
+  const decision = decideCall({
+    grade: 'critical', toolName: 'pwsh', policy, snapshot: snap(1400, 8192),
+    stopLine: 1800, trigger: '物理可用 1400 MB ≤ 停手线 1800 MB',
+  })
   assert.equal(decision.action, 'deny')
-  assert.match(decision.reason, /预占线为 1024 MB/)
-  assert.match(decision.reason, /原始可用物理 2000 MB/)
-})
-
-test('decideCall：没开预占时不说预占的事', () => {
-  const policy = { heavyTools: ['pwsh'], denyHeavyOnCritical: true }
-  const decision = decideCall({ grade: 'critical', toolName: 'pwsh', policy, snapshot: applyReserve(snap(800), 0) })
-  assert.equal(decision.action, 'deny')
+  assert.match(decision.reason, /重活停手线 1800 MB/)
+  assert.match(decision.reason, /物理可用 1400 MB ≤ 停手线 1800 MB/)
   assert.ok(!decision.reason.includes('预占'))
 })
 
-test('normalizeCeiling：Infinity 必须变成有限数，否则工具输出会被整条拒绝', () => {
-  // `JSON.stringify(Infinity)` 得到 `null`，而 DSH 的工具输出校验对「序列化一次就变样」
-  // 的值是**整条拒绝**：`resource_guard` 不是少个字段，而是直接报
-  // `value is not lossless JSON`。踩过一次 —— 能力层不可用时快照里没有 totalMb，
-  // 上限退回 Infinity，于是观测模式下这个工具完全不可用。
-  assert.equal(normalizeCeiling(Number.POSITIVE_INFINITY), MAX_RESERVE_MB, '没有天花板时用固定上限兜住')
-  // `-Infinity` / `NaN` 都是「不该出现的输入」，一律回落到固定上限 ——
-  // 夹成 0 会让面板上的上限变成「此刻一点都不能预占」，那是另一个谎。
-  assert.equal(normalizeCeiling(Number.NEGATIVE_INFINITY), MAX_RESERVE_MB)
-  assert.equal(normalizeCeiling(Number.NaN), MAX_RESERVE_MB)
-  assert.equal(normalizeCeiling(3456), 3456)
-  assert.equal(normalizeCeiling(-5), 0, '负数没有意义')
-  assert.equal(normalizeCeiling(3456.7), 3456, '取整，与其它 MB 字段一致')
-})
-
-test('reserveCeilingMb：读不到总量时上限退化成固定天花板，不是 Infinity', () => {
-  // 纯函数层保留 `Infinity` 这个中性元（`Math.min` 的用法），由 `normalizeCeiling`
-  // 在对外边界收口。这条断言两侧都钉住，免得以后有人「顺手」把收口删掉。
-  const unknown = reserveCeilingMb({ totalMb: 0, availPhysMb: 0 }, Number.POSITIVE_INFINITY)
-  assert.equal(unknown, Number.POSITIVE_INFINITY)
-  assert.equal(normalizeCeiling(unknown), MAX_RESERVE_MB)
-  assert.equal(reserveCeilingMb({ totalMb: 32768, availPhysMb: 5000 }, Number.POSITIVE_INFINITY), 5000)
-  assert.equal(reserveCeilingMb({ totalMb: 32768, availPhysMb: 9000 }, 8192), 8192, '固定天花板优先')
+test('web_fetch/web_search 不再默认算重活；显式加进 heavyTools 仍然拦', () => {
+  const policy = { heavyTools: ['pwsh'], heavyPatterns: ['job_*'], denyHeavyOnCritical: true }
+  for (const tool of ['web_fetch', 'web_search']) {
+    assert.equal(decideCall({ grade: 'critical', toolName: tool, policy }).action, 'allow')
+    assert.equal(decideCall({ grade: 'critical', toolName: tool, policy: { ...policy, heavyTools: ['pwsh', tool] } }).action, 'deny')
+  }
 })
