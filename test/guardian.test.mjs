@@ -429,6 +429,7 @@ test('趋势单独变 critical 不拒绝重活：余额充足时放行（2026-12
   assert.equal(decision.action, 'allow', '余额充足时不能仅因趋势拒绝')
   assert.equal(guardian.state().grade, 'normal')
   assert.equal(guardian.state().trendGrade, 'critical')
+  assert.equal(guardian.state().lastDenial, null, '放行不得留下拒绝记录')
 })
 
 test('临时放行一次只越过停手线：提交/CPU/预算仍生效', async () => {
@@ -683,4 +684,155 @@ test('矛盾自检：压力真的上来就关掉自检，恢复强制（不能�
   guardian.tick()
   guardian.tick()
   assert.equal(guardian.state().escapes.selfCheckOpen, false, '真紧张时必须恢复强制')
+})
+
+test('拒绝原因码：停手线拒绝带 denialCause 与 lastDenial，不再笼统说「由预算/并发闸拒绝」', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 1544, availCommitMb: 8189, loadPercent: 95 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ heavyMinFreeMb: 1800, warnFreeMemoryMb: 3000 }),
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+  const decision = await guardian.gate('pwsh')
+  assert.equal(decision.action, 'deny')
+  assert.equal(decision.denialCause, 'physical-stop-line')
+  assert.match(decision.reason, /系统可用物理已到停手线/)
+  assert.match(decision.reason, /物理可用 1544 MB ≤ 停手线 1800 MB/)
+  assert.ok(!decision.reason.includes('由预算/并发闸拒绝'))
+  const state = guardian.state()
+  assert.equal(state.lastDenial.cause, 'physical-stop-line')
+  assert.equal(state.lastDenial.tool, 'pwsh')
+  assert.equal(state.lastDenial.availPhysMb, 1544)
+  assert.equal(state.lastDenial.heavyMinFreeMb, 1800)
+})
+
+test('拒绝原因码：预算余量不足（grade normal）要写清余量、所需与两个阈值', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 3100, availCommitMb: 8000, loadPercent: 80 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ dshMemoryCapMb: 6144, heavyCostMb: 512, headroomFloorMb: 1024 }),
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+  guardian.treeCommitMb = 5500
+  guardian.refreshBudget()
+  const decision = await guardian.gate('pwsh')
+  assert.equal(decision.action, 'deny')
+  assert.equal(decision.denialCause, 'headroom')
+  assert.match(decision.reason, /预算余量不足/)
+  assert.match(decision.reason, /余 644 MB < 放行所需 1024 MB/)
+  assert.match(decision.reason, /余量线 1024 MB 与单活成本 512 MB 取较大者/)
+  assert.equal(guardian.state().lastDenial.cause, 'headroom')
+  assert.match(guardian.state().lastDenial.detail, /余 644 MB/)
+})
+
+test('拒绝原因码：并发排队超时是 concurrency，限速是 rate，各自写明来源', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 8192, availCommitMb: 8192, loadPercent: 25 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ maxConcurrency: 1, minConcurrency: 1, queueTimeoutMs: 0 }),
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+  assert.equal((await guardian.gate('pwsh')).action, 'allow')
+  const queued = await guardian.gate('pwsh')
+  assert.equal(queued.action, 'deny')
+  assert.equal(queued.denialCause, 'concurrency')
+  assert.match(queued.reason, /排队/)
+  assert.match(guardian.state().lastDenial.detail, /并发上限 1/)
+  guardian.releaseSlot()
+
+  const limited = new ResourceGuardian({
+    config: budgetConfig({ warnFreeMemoryMb: 3000, heavyMinFreeMb: 1800, warnRatePerSec: 1, warnBurst: 1, maxConcurrency: 3, warnDelayMs: 0 }),
+    env: {},
+  })
+  limited.win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 2500, availCommitMb: 8192, loadPercent: 70 } })
+  await limited.start()
+  const first = await limited.gate('pwsh')
+  assert.equal(first.action, 'allow')
+  const rate = await limited.gate('pwsh')
+  assert.equal(rate.action, 'deny')
+  assert.equal(rate.denialCause, 'rate')
+  assert.match(rate.reason, /触发限速/)
+  assert.match(limited.state().lastDenial.detail, /触发限速：1 条\/秒/)
+})
+
+test('迟滞保持：读数已回到停手线上方、仍因回线确认未满被拒时必须写明 1/3（2026-12-24 08:41:25 真机现场）', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 1544, availCommitMb: 8189, loadPercent: 95 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ heavyMinFreeMb: 1800, warnFreeMemoryMb: 3000, escalateSamples: 1, recoverSamples: 3 }),
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+  assert.equal(guardian.state().resourceGrade, 'critical')
+  assert.equal((await guardian.gate('pwsh')).action, 'deny')
+
+  win32.state.memory = { totalMb: 32768, availPhysMb: 3060, availCommitMb: 8810, loadPercent: 90 }
+  const held = await guardian.gate('pwsh')
+  assert.equal(held.action, 'deny', '回线确认 1/3 未满，仍应保持 critical')
+  assert.equal(held.denialCause, 'memory-hysteresis')
+  assert.match(held.reason, /读数已回落但仍在迟滞保持/)
+  assert.match(held.reason, /触发：等级 critical 仍在迟滞保持（瞬时 normal，回线确认 1\/3，尚需 2 次采样）/)
+  assert.ok(!held.reason.includes('≤ 停手线'), '读数 3060 已高于停手线，不能再写成停手线触发')
+
+  const held2 = await guardian.gate('pwsh')
+  assert.equal(held2.denialCause, 'memory-hysteresis')
+  assert.match(held2.reason, /回线确认 2\/3/)
+  const recovered = await guardian.gate('pwsh')
+  assert.equal(recovered.action, 'allow', '3 次回线确认后恢复放行')
+  assert.equal(guardian.state().resourceGrade, 'normal')
+})
+
+test('CPU 触发：整机到 critical 线时原因写清 CPU 线，而不是笼统的预算/并发闸', async () => {
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 8192, availCommitMb: 8192, loadPercent: 25 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ cpuWarnPercent: 75, cpuCriticalPercent: 90, warnRatePerSec: 0 }),
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+  guardian.refreshCpu = () => {
+    guardian.cpu = { cpuPercent: 93.5, dshCpuPercent: 12, known: true }
+    guardian.rawCpuGrade = 'critical'
+    guardian.cpuTracker.grade = 'critical'
+    return 'critical'
+  }
+  const decision = await guardian.gate('pwsh')
+  assert.equal(decision.action, 'deny')
+  assert.equal(decision.denialCause, 'cpu-critical')
+  assert.match(decision.reason, /CPU 到达临界线/)
+  assert.match(decision.reason, /触发：CPU 整机 93.5% ≥ critical 线 90%/)
+  assert.equal(guardian.state().lastDenial.cause, 'cpu-critical')
+})
+test('resource_guard 输出：rawCpuGrade 与 lastDenial 在 schema 与返回值里都有；拒绝后 lastDenial 带回原因码', async () => {
+  const { defineResourceGuardTool } = await import('../lib/index.js')
+  const win32 = fakeWin32({ memory: { totalMb: 32768, availPhysMb: 1544, availCommitMb: 8189, loadPercent: 95 } })
+  const guardian = new ResourceGuardian({
+    config: budgetConfig({ heavyMinFreeMb: 1800, warnFreeMemoryMb: 3000, dshMemoryCapMb: 6144 }),
+    env: {},
+  })
+  guardian.win32 = win32
+  await guardian.start()
+  const tool = defineResourceGuardTool(guardian)
+  const props = tool.output.schema.properties
+  assert.equal(props.rawCpuGrade.type, 'string')
+  assert.ok(Array.isArray(props.lastDenial.oneOf), 'lastDenial 是可空对象，只能写 oneOf [null, object]')
+  assert.ok(props.lastDenial.oneOf.some((branch) => branch.type === 'object' && branch.properties.cause))
+  assert.equal(props.lastDenial.oneOf.some((branch) => branch.type === 'null'), true)
+
+  const before = await tool.execute({})
+  assert.equal(before.lastDenial, null, '还没拒绝过时 lastDenial 为 null')
+  assert.equal(before.rawCpuGrade, 'normal')
+
+  await guardian.gate('pwsh')
+  const after = await tool.execute({})
+  assert.equal(after.lastDenial.cause, 'physical-stop-line')
+  assert.equal(after.lastDenial.grade, 'critical')
+  assert.equal(after.lastDenial.availPhysMb, 1544)
+  assert.equal(after.lastDenial.heavyMinFreeMb, 1800)
+  assert.equal(after.lastDenial.inFlight, 0)
+  assert.doesNotThrow(() => JSON.stringify(after), 'resource_guard 返回值必须可 JSON 序列化')
+  assert.equal((await tool.execute({})).lastDenial.cause, 'physical-stop-line', 'lastDenial 记录最近一次拒绝')
 })
