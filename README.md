@@ -152,13 +152,13 @@ Windows 的内存硬顶撞上时没有可捕获的异常，Node 只吐一句 `FA
 dsh plugin --profile web add dsh-rampart
 ```
 
-已发布到 npm，`npm view dsh-rampart version` → `0.5.0`。
+已发布到 npm，`npm view dsh-rampart version` → `0.5.1`。
 
 **不想走 npm**（或内网隔离的机器）可以用 GitHub Release 的 tarball，装的是同一份东西
 （`shasum` 与 registry 上的 `dist.shasum` 逐位一致）：
 
 ```powershell
-dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.5.0/dsh-rampart.tgz
+dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/download/v0.5.1/dsh-rampart.tgz
 ```
 
 > **别用 `add github:tataCrayon/dsh-rampart`。** npm 会把它解析成 `ssh://git@github.com/...`，
@@ -170,18 +170,18 @@ dsh plugin --profile web add https://github.com/tataCrayon/dsh-rampart/releases/
 <details>
 <summary><b>刚发的新版装到旧版？（pnpm 的 24 小时冷却期，点开）</b></summary>
 
-**现象**：`npm view dsh-rampart version` 说 `0.5.0`，但 `dsh plugin add dsh-rampart`
+**现象**：`npm view dsh-rampart version` 说 `0.5.1`，但 `dsh plugin add dsh-rampart`
 装进去的是 `0.4.3`（或者更早）。
 
 **这不是插件的问题，也不是 registry 没更新。** 是 pnpm 的供应链保护 `minimumReleaseAge`。
 默认 1440 分钟（24 小时），刚发布的版本先不进候选集，给撤回和投毒留一个观察窗。
 `npm install` 没有这个逻辑，所以同一个包在两种包管理器下行为不同。
 
-它拦的是**解析**，不只是「挑 latest」，所以 `^0.5.0` 范围重装也会停在旧版。三个办法：
+它拦的是**解析**，不只是「挑 latest」，所以 `^0.5.1` 范围重装也会停在旧版。三个办法：
 
 ```powershell
 # A. 钉死版本号（最直接，不动任何全局设置）
-dsh plugin --profile web add dsh-rampart@0.5.0
+dsh plugin --profile web add dsh-rampart@0.5.1
 ```
 
 ```yaml
