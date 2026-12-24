@@ -1,6 +1,6 @@
 {
   "name": "dsh-rampart",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Fixes the problem where DSH fans out tool calls and subagents without checking how much memory or CPU is left, dragging the machine into swap thrash, a frozen window, or a lost session. Rampart guards DSH by watching its memory budget, free physical/commit memory and CPU, narrowing concurrency and throttling the rate, and refusing the next batch of heavy calls (shell, workflow, subagent) while headroom is short - read/write and other lifeline tools always pass. A readout beside the composer shows machine and DSH usage; the panel lets you set the stop line or temporarily allow one heavy call.",
   "type": "module",
   "main": "lib/index.js",
